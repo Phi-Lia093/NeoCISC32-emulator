@@ -1,0 +1,20 @@
+# Rust build products and editor analysis caches.
+/target/
+**/target/
+rust-analyzer/
+
+# Local emulator output and scratch space.
+out/
+*.bin
+*.lst
+*.trace
+!**/tests/**/*.bin
+!**/tests/**/*.lst
+
+# Editor and operating-system clutter.
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*~
