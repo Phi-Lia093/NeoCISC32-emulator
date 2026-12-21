@@ -1,4 +1,4 @@
-//! Base-integer execution, bus dispatch, and the public step API.
+//! Execution, MMU/bus dispatch, traps, and the public step API.
 
 use std::collections::BTreeSet;
 
@@ -8,7 +8,8 @@ use neocisc32_isa::{
 };
 
 use crate::error::{
-    AccessKind, BusError, ConfigError, FatalReason, LoadError, StepOutcome, StopReason,
+    AccessKind, BusError, ConfigError, FatalReason, InterruptError, LoadError, StepOutcome,
+    StopReason, TrapInfo,
 };
 use crate::flags::{
     add_flags, condition_holds, logical_flags, result_flags, signed_value, sub_flags, width_mask,
@@ -16,7 +17,12 @@ use crate::flags::{
 };
 use crate::host::{HostConsole, HostDevice};
 use crate::memory::{Memory, HOST_PAGE_BASE, PAGE_SIZE};
-use crate::state::{MachineState, CF, DEFINED_FLAGS_MASK, OF, PF, SF, ZF};
+use crate::state::{
+    MachineState, CF, DEFINED_FLAGS_MASK, OF, PF, SF, TIMER_ENABLE, TIMER_IRQ_ENABLE,
+    TIMER_PENDING, TIMER_PERIODIC, TIMER_VECTOR_SHIFT, TIMER_WRITABLE_MASK, VFP_CSR_WRITABLE_MASK,
+    ZF,
+};
+use crate::tlb::{Tlb, TlbEntry, LARGE_PAGE_SIZE, PAGE_SIZE as TLB_PAGE_SIZE};
 
 pub const DEFAULT_MEMORY_SIZE: u32 = 64 * 1024 * 1024;
 
@@ -49,13 +55,68 @@ impl EmulatorConfig {
 
 enum FetchError {
     Bus(BusError),
+    PageFault { address: u32, error_code: u32 },
     Undecodable,
 }
 
 enum ExecError {
     Bus(BusError),
     Architectural { vector: u8, error_code: u32 },
+    PageFault { address: u32, error_code: u32 },
+    SoftwareTrap { vector: u8, return_eip: u32 },
     Unimplemented(Opcode),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageAccess {
+    read: bool,
+    write: bool,
+    execute: bool,
+}
+
+impl PageAccess {
+    const fn read() -> Self {
+        Self {
+            read: true,
+            write: false,
+            execute: false,
+        }
+    }
+
+    const fn write() -> Self {
+        Self {
+            read: false,
+            write: true,
+            execute: false,
+        }
+    }
+
+    const fn read_write() -> Self {
+        Self {
+            read: true,
+            write: true,
+            execute: false,
+        }
+    }
+
+    const fn execute() -> Self {
+        Self {
+            read: false,
+            write: false,
+            execute: true,
+        }
+    }
+}
+
+enum TranslateError {
+    PageFault { address: u32, error_code: u32 },
+    Bus(BusError),
+}
+
+impl From<BusError> for TranslateError {
+    fn from(error: BusError) -> Self {
+        Self::Bus(error)
+    }
 }
 
 impl From<BusError> for ExecError {
@@ -77,6 +138,10 @@ pub struct Emulator<H: HostConsole = Vec<u8>> {
     fatal: Option<FatalReason>,
     instructions_retired: u64,
     started: bool,
+    tlb: Tlb,
+    pending_external: BTreeSet<u8>,
+    data_reads: Vec<(u32, u8)>,
+    data_writes: Vec<(u32, u8)>,
 }
 
 impl Emulator<Vec<u8>> {
@@ -100,6 +165,10 @@ impl<H: HostConsole> Emulator<H> {
             fatal: None,
             instructions_retired: 0,
             started: false,
+            tlb: Tlb::default(),
+            pending_external: BTreeSet::new(),
+            data_reads: Vec::new(),
+            data_writes: Vec::new(),
         })
     }
 
@@ -151,6 +220,41 @@ impl<H: HostConsole> Emulator<H> {
         self.breakpoints.clear();
     }
 
+    /// Advance the core timer by host-selected core-timer ticks.
+    pub fn tick_timer(&mut self, ticks: u64) {
+        if self.fatal.is_some() || self.shutdown.is_some() {
+            return;
+        }
+        for _ in 0..ticks {
+            if self.state.timer_ctrl & TIMER_ENABLE == 0 {
+                break;
+            }
+            let next = self.state.timer_count.wrapping_add(1);
+            self.state.timer_count = next;
+            if next == self.state.timer_compare {
+                self.state.timer_ctrl |= TIMER_PENDING;
+                if self.state.timer_ctrl & TIMER_PERIODIC != 0 {
+                    self.state.timer_count = 0;
+                } else {
+                    self.state.timer_ctrl &= !TIMER_ENABLE;
+                }
+            }
+        }
+    }
+
+    /// Queue one external hardware interrupt line for vectors 16..=255.
+    pub fn raise_interrupt(&mut self, vector: u8) -> Result<(), InterruptError> {
+        if vector < 16 {
+            return Err(InterruptError::InvalidVector(vector));
+        }
+        self.pending_external.insert(vector);
+        Ok(())
+    }
+
+    pub fn tlb_entry_count(&self) -> usize {
+        self.tlb.len()
+    }
+
     pub fn load_image(&mut self, address: u32, data: &[u8]) -> Result<(), LoadError> {
         if self.started {
             return Err(LoadError::MachineAlreadyStarted);
@@ -177,29 +281,326 @@ impl<H: HostConsole> Emulator<H> {
         StepOutcome::Fatal(reason)
     }
 
-    fn fetch_instruction(&self, eip: u32) -> Result<(Instruction, u8), FetchError> {
-        if eip >= self.memory.size() {
-            return Err(FetchError::Bus(BusError {
-                access: AccessKind::Fetch,
-                address: eip,
-                size: 1,
-            }));
-        }
-        let available = (self.memory.size() - eip).min(MAX_SCALAR_LEN as u32) as usize;
-        let bytes = self
-            .memory
-            .read(eip, available, AccessKind::Fetch)
-            .map_err(FetchError::Bus)?;
-        match decode_one(&bytes) {
-            Ok(decoded) => Ok((decoded.instruction, decoded.len)),
-            Err(CodecError::Truncated | CodecError::NoInstruction) => {
-                Err(FetchError::Bus(BusError {
-                    access: AccessKind::Fetch,
-                    address: eip,
-                    size: available as u8,
-                }))
+    fn fetch_instruction(&mut self, eip: u32) -> Result<(Instruction, u8), FetchError> {
+        let mut bytes = Vec::with_capacity(MAX_SCALAR_LEN);
+        for offset in 0..MAX_SCALAR_LEN {
+            let address = eip.wrapping_add(offset as u32);
+            let physical = match self.translate(address, PageAccess::execute()) {
+                Ok(physical) => physical,
+                Err(TranslateError::PageFault {
+                    address,
+                    error_code,
+                }) => {
+                    return Err(FetchError::PageFault {
+                        address,
+                        error_code,
+                    })
+                }
+                Err(TranslateError::Bus(mut error)) => {
+                    error.access = AccessKind::Fetch;
+                    error.address = eip;
+                    error.size = bytes.len().max(1) as u8;
+                    return Err(FetchError::Bus(error));
+                }
+            };
+            let byte = match self.read_physical_ram_u8(physical) {
+                Ok(byte) => byte,
+                Err(mut error) => {
+                    error.access = AccessKind::Fetch;
+                    error.address = eip;
+                    error.size = bytes.len().max(1) as u8;
+                    return Err(FetchError::Bus(error));
+                }
+            };
+            bytes.push(byte);
+            match decode_one(&bytes) {
+                Ok(decoded) => return Ok((decoded.instruction, decoded.len)),
+                Err(CodecError::Truncated | CodecError::NoInstruction) => {}
+                Err(_) => return Err(FetchError::Undecodable),
             }
-            Err(_) => Err(FetchError::Undecodable),
+        }
+        Err(FetchError::Undecodable)
+    }
+
+    fn read_physical_ram_u8(&self, address: u32) -> Result<u8, BusError> {
+        self.memory.read_u8(address, AccessKind::Read)
+    }
+
+    fn read_physical_ram_u32(&self, address: u32) -> Result<u32, BusError> {
+        self.memory.read_u32(address, AccessKind::Read)
+    }
+
+    fn write_physical_ram_u32(&mut self, address: u32, value: u32) -> Result<(), BusError> {
+        self.memory.write_u32(address, value)
+    }
+
+    fn page_fault_error(&self, access: PageAccess, present: bool, reserved: bool) -> u32 {
+        let mut error = 0u32;
+        if present {
+            error |= 1;
+        }
+        if access.write {
+            error |= 2;
+        }
+        if self.state.cpl == 3 {
+            error |= 4;
+        }
+        if access.execute {
+            error |= 8;
+        }
+        if reserved {
+            error |= 16;
+        }
+        error
+    }
+
+    fn permission_denied(&self, entry: &TlbEntry, access: PageAccess) -> bool {
+        (access.read && !entry.readable)
+            || (access.write && !entry.writable)
+            || (access.execute && !entry.executable)
+            || (self.state.cpl == 3 && !entry.user)
+    }
+
+    fn set_leaf_dirty(&mut self, leaf_address: u32) -> Result<(), TranslateError> {
+        let current = self
+            .read_physical_ram_u32(leaf_address)
+            .map_err(TranslateError::Bus)?;
+        if current & (1 << 6) == 0 {
+            self.write_physical_ram_u32(leaf_address, current | (1 << 6))
+                .map_err(TranslateError::Bus)?;
+        }
+        Ok(())
+    }
+
+    /// Translate one virtual address for a data or instruction access.
+    fn translate(&mut self, address: u32, access: PageAccess) -> Result<u32, TranslateError> {
+        if !self.state.pe {
+            return Ok(address);
+        }
+        if let Some(entry) = self.tlb.lookup(address) {
+            if self.permission_denied(&entry, access) {
+                return Err(TranslateError::PageFault {
+                    address,
+                    error_code: self.page_fault_error(access, true, false),
+                });
+            }
+            if access.write {
+                self.set_leaf_dirty(entry.leaf_address)?;
+            }
+            return Ok(entry
+                .physical_base
+                .wrapping_add(address.wrapping_sub(entry.va_base)));
+        }
+
+        let directory_index = (address >> 22) & 0x3FF;
+        let pde_address = self
+            .state
+            .pt_base
+            .wrapping_add(directory_index.wrapping_mul(4));
+        let pde = self
+            .read_physical_ram_u32(pde_address)
+            .map_err(TranslateError::Bus)?;
+        if pde & 1 == 0 {
+            return Err(TranslateError::PageFault {
+                address,
+                error_code: self.page_fault_error(access, false, false),
+            });
+        }
+
+        if pde & 0x80 != 0 {
+            if pde & 0x003F_F000 != 0 {
+                return Err(TranslateError::PageFault {
+                    address,
+                    error_code: self.page_fault_error(access, false, true),
+                });
+            }
+            let entry = TlbEntry {
+                va_base: address & !(LARGE_PAGE_SIZE - 1),
+                size: LARGE_PAGE_SIZE,
+                physical_base: pde & 0xFFC0_0000,
+                readable: pde & 2 != 0,
+                writable: pde & 4 != 0,
+                executable: pde & 8 != 0,
+                user: pde & 16 != 0,
+                leaf_address: pde_address,
+            };
+            if self.permission_denied(&entry, access) {
+                return Err(TranslateError::PageFault {
+                    address,
+                    error_code: self.page_fault_error(access, true, false),
+                });
+            }
+            let mut updated = pde | (1 << 5);
+            if access.write {
+                updated |= 1 << 6;
+            }
+            if updated != pde {
+                self.write_physical_ram_u32(pde_address, updated)
+                    .map_err(TranslateError::Bus)?;
+            }
+            self.tlb.insert(entry);
+            return Ok(entry
+                .physical_base
+                .wrapping_add(address & (LARGE_PAGE_SIZE - 1)));
+        }
+
+        let table_index = (address >> 12) & 0x3FF;
+        let pte_address = (pde & 0xFFFF_F000).wrapping_add(table_index.wrapping_mul(4));
+        let pte = self
+            .read_physical_ram_u32(pte_address)
+            .map_err(TranslateError::Bus)?;
+        if pte & 0x80 != 0 {
+            return Err(TranslateError::PageFault {
+                address,
+                error_code: self.page_fault_error(access, false, true),
+            });
+        }
+        if pte & 1 == 0 {
+            return Err(TranslateError::PageFault {
+                address,
+                error_code: self.page_fault_error(access, false, false),
+            });
+        }
+        let entry = TlbEntry {
+            va_base: address & !(TLB_PAGE_SIZE - 1),
+            size: TLB_PAGE_SIZE,
+            physical_base: pte & 0xFFFF_F000,
+            readable: pde & pte & 2 != 0,
+            writable: pde & pte & 4 != 0,
+            executable: pde & pte & 8 != 0,
+            user: pde & pte & 16 != 0,
+            leaf_address: pte_address,
+        };
+        if self.permission_denied(&entry, access) {
+            return Err(TranslateError::PageFault {
+                address,
+                error_code: self.page_fault_error(access, true, false),
+            });
+        }
+        let mut updated = pte | (1 << 5);
+        if access.write {
+            updated |= 1 << 6;
+        }
+        if updated != pte {
+            self.write_physical_ram_u32(pte_address, updated)
+                .map_err(TranslateError::Bus)?;
+        }
+        self.tlb.insert(entry);
+        Ok(entry
+            .physical_base
+            .wrapping_add(address & (TLB_PAGE_SIZE - 1)))
+    }
+
+    fn translate_chunks(
+        &mut self,
+        address: u32,
+        length: u32,
+        access: PageAccess,
+    ) -> Result<Vec<(u32, u32)>, ExecError> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.state.pe {
+            return Ok(vec![(address, length)]);
+        }
+        let mut chunks = Vec::new();
+        let mut offset = 0u32;
+        while offset < length {
+            let current = address.wrapping_add(offset);
+            let page_offset = current & (TLB_PAGE_SIZE - 1);
+            let chunk = (TLB_PAGE_SIZE - page_offset).min(length - offset);
+            let physical = match self.translate(current, access) {
+                Ok(physical) => physical,
+                Err(TranslateError::PageFault {
+                    address,
+                    error_code,
+                }) => {
+                    return Err(ExecError::PageFault {
+                        address,
+                        error_code,
+                    });
+                }
+                Err(TranslateError::Bus(error)) => return Err(ExecError::Bus(error)),
+            };
+            chunks.push((physical, chunk));
+            offset += chunk;
+        }
+        Ok(chunks)
+    }
+
+    fn read_memory_bytes(
+        &mut self,
+        address: u32,
+        length: u8,
+        access: PageAccess,
+        record: bool,
+    ) -> Result<Vec<u8>, ExecError> {
+        let chunks = self.translate_chunks(address, u32::from(length), access)?;
+        let mut output = Vec::with_capacity(length as usize);
+        for (physical, chunk) in chunks {
+            if chunk == 4 {
+                let value = self.read_bus(physical, 4, AccessKind::Read)?;
+                output.extend_from_slice(&value.to_le_bytes());
+            } else if chunk == 1 {
+                output.push(self.read_bus(physical, 1, AccessKind::Read)? as u8);
+            } else {
+                for index in 0..chunk {
+                    output.push(
+                        self.read_bus(physical.wrapping_add(index), 1, AccessKind::Read)? as u8,
+                    );
+                }
+            }
+        }
+        if record {
+            self.data_reads.push((address, length));
+        }
+        Ok(output)
+    }
+
+    fn write_memory_bytes(
+        &mut self,
+        address: u32,
+        data: &[u8],
+        access: PageAccess,
+        record: bool,
+    ) -> Result<(), ExecError> {
+        let chunks = self.translate_chunks(address, data.len() as u32, access)?;
+        let mut offset = 0usize;
+        for (physical, chunk) in chunks {
+            let chunk = chunk as usize;
+            let bytes = &data[offset..offset + chunk];
+            if chunk == 4 {
+                let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                self.write_bus(physical, 4, value)?;
+            } else if chunk == 1 {
+                self.write_bus(physical, 1, u32::from(bytes[0]))?;
+            } else {
+                for (index, byte) in bytes.iter().enumerate() {
+                    self.write_bus(physical.wrapping_add(index as u32), 1, u32::from(*byte))?;
+                }
+            }
+            offset += chunk;
+        }
+        if record {
+            self.data_writes.push((address, data.len() as u8));
+        }
+        Ok(())
+    }
+
+    fn read_data_memory(&mut self, address: u32, width: u8) -> Result<u32, ExecError> {
+        let bytes = self.read_memory_bytes(address, width, PageAccess::read(), true)?;
+        Ok(if width == 4 {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            u32::from(bytes[0])
+        })
+    }
+
+    fn write_data_memory(&mut self, address: u32, width: u8, value: u32) -> Result<(), ExecError> {
+        if width == 4 {
+            self.write_memory_bytes(address, &value.to_le_bytes(), PageAccess::write(), true)
+        } else {
+            self.write_memory_bytes(address, &[value as u8], PageAccess::write(), true)
         }
     }
 
@@ -279,12 +680,11 @@ impl<H: HostConsole> Emulator<H> {
             Operand::Reg32(code) => Ok(self.state.gpr(code)),
             Operand::Mem8(address) => {
                 let effective = self.effective_address(&address, next_eip, sp_override);
-                Ok(self.read_bus(effective, 1, AccessKind::Read)?)
+                self.read_data_memory(effective, 1)
             }
             Operand::Mem32(address) => {
                 let effective = self.effective_address(&address, next_eip, sp_override);
-                self.read_bus(effective, 4, AccessKind::Read)
-                    .map_err(Into::into)
+                self.read_data_memory(effective, 4)
             }
             Operand::Imm8(value) => Ok(if width == 8 {
                 value as u32
@@ -320,12 +720,11 @@ impl<H: HostConsole> Emulator<H> {
             }
             Operand::Mem8(address) => {
                 let effective = self.effective_address(&address, next_eip, sp_override);
-                self.write_bus(effective, 1, value & mask)
-                    .map_err(Into::into)
+                self.write_data_memory(effective, 1, value & mask)
             }
             Operand::Mem32(address) => {
                 let effective = self.effective_address(&address, next_eip, sp_override);
-                self.write_bus(effective, 4, value).map_err(Into::into)
+                self.write_data_memory(effective, 4, value)
             }
             _ => Err(ExecError::Architectural {
                 vector: 1,
@@ -341,8 +740,7 @@ impl<H: HostConsole> Emulator<H> {
             Operand::Reg32(code) => Ok(self.state.gpr(code)),
             Operand::Mem32(address) => {
                 let effective = self.effective_address(&address, next_eip, None);
-                self.read_bus(effective, 4, AccessKind::Read)
-                    .map_err(Into::into)
+                self.read_data_memory(effective, 4)
             }
             _ => Err(ExecError::Architectural {
                 vector: 1,
@@ -717,14 +1115,14 @@ impl<H: HostConsole> Emulator<H> {
     fn execute_push(&mut self, operand: Operand, next_eip: u32) -> Result<u32, ExecError> {
         let value = self.read_data(operand, 32, next_eip, None)?;
         let new_sp = self.state.gpr(2).wrapping_sub(4);
-        self.write_bus(new_sp, 4, value)?;
+        self.write_data_memory(new_sp, 4, value)?;
         self.state.set_gpr(2, new_sp);
         Ok(next_eip)
     }
 
     fn execute_pop(&mut self, operand: Operand, next_eip: u32) -> Result<u32, ExecError> {
         let old_sp = self.state.gpr(2);
-        let value = self.read_bus(old_sp, 4, AccessKind::Read)?;
+        let value = self.read_data_memory(old_sp, 4)?;
         let new_sp = old_sp.wrapping_add(4);
         match operand {
             Operand::Reg32(2) => {
@@ -751,7 +1149,7 @@ impl<H: HostConsole> Emulator<H> {
     fn execute_call(&mut self, target: Operand, next_eip: u32) -> Result<u32, ExecError> {
         let destination = self.target_value(target, next_eip)?;
         let new_sp = self.state.gpr(2).wrapping_sub(4);
-        self.write_bus(new_sp, 4, next_eip)?;
+        self.write_data_memory(new_sp, 4, next_eip)?;
         self.state.set_gpr(2, new_sp);
         Ok(destination)
     }
@@ -759,7 +1157,7 @@ impl<H: HostConsole> Emulator<H> {
     fn execute_ret(&mut self, immediate: Option<u32>, next_eip: u32) -> Result<u32, ExecError> {
         let _ = next_eip;
         let old_sp = self.state.gpr(2);
-        let return_eip = self.read_bus(old_sp, 4, AccessKind::Read)?;
+        let return_eip = self.read_data_memory(old_sp, 4)?;
         let new_sp = old_sp.wrapping_add(4).wrapping_add(immediate.unwrap_or(0));
         self.state.set_gpr(2, new_sp);
         Ok(return_eip)
@@ -790,7 +1188,10 @@ impl<H: HostConsole> Emulator<H> {
         let expected = self.state.gpr(expected_register);
         let replacement = self.read_data(operands[1], 32, next_eip, None)?;
         let old_destination = match destination_address {
-            Some(address) => self.read_bus(address, 4, AccessKind::Read)?,
+            Some(address) => {
+                let bytes = self.read_memory_bytes(address, 4, PageAccess::read_write(), true)?;
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            }
             None => match operands[2] {
                 Operand::Reg32(code) => self.state.gpr(code),
                 _ => {
@@ -804,7 +1205,12 @@ impl<H: HostConsole> Emulator<H> {
         let (_, flags) = sub_flags(expected, old_destination, false, 32);
         if expected == old_destination {
             if let Some(address) = destination_address {
-                self.write_bus(address, 4, replacement)?;
+                self.write_memory_bytes(
+                    address,
+                    &replacement.to_le_bytes(),
+                    PageAccess::read_write(),
+                    true,
+                )?;
             } else if let Operand::Reg32(code) = operands[2] {
                 self.state.set_gpr(code, replacement);
             }
@@ -813,6 +1219,241 @@ impl<H: HostConsole> Emulator<H> {
         }
         flags.write(&mut self.state);
         Ok(next_eip)
+    }
+
+    fn read_control_register(&mut self, index: u32) -> Result<u32, ExecError> {
+        if index <= 0x1F {
+            return Ok(0);
+        }
+        if (0x1_0000..=0x1_01FF).contains(&index) {
+            if self.state.cpl != 0 {
+                return Err(ExecError::Architectural {
+                    vector: 2,
+                    error_code: 0,
+                });
+            }
+            let vector = ((index - 0x1_0000) / 2) as usize;
+            let gate = self.state.gates[vector];
+            return Ok(if (index - 0x1_0000) & 1 == 0 {
+                gate.handler
+            } else {
+                gate.attr
+            });
+        }
+        if !(0x20..=0x41).contains(&index) {
+            return Err(ExecError::Architectural {
+                vector: 1,
+                error_code: 0,
+            });
+        }
+        let kernel_only = (0x20..=0x27).contains(&index);
+        if kernel_only && self.state.cpl != 0 {
+            return Err(ExecError::Architectural {
+                vector: 2,
+                error_code: 0,
+            });
+        }
+        match index {
+            0x20 => Ok(self.state.cms()),
+            0x21 => Ok(self.state.trap_eip),
+            0x22 => Ok(self.state.trap_cause),
+            0x23 => Ok(self.state.pf_addr),
+            0x24 => Ok(self.state.timer_count),
+            0x25 => Ok(self.state.timer_compare),
+            0x26 => Ok(self.state.timer_ctrl & (TIMER_WRITABLE_MASK | TIMER_PENDING)),
+            0x27 => Ok(self.state.pt_base),
+            0x28 => Ok(self.state.dbg_ctrl),
+            0x29..=0x37 => Ok(self.state.dbg_addr[(index - 0x29) as usize]),
+            0x38 => Ok(self.state.dbg_status),
+            0x39 => {
+                if !self.state.simd_en {
+                    return Err(ExecError::Architectural {
+                        vector: 6,
+                        error_code: 0,
+                    });
+                }
+                Ok(self.state.vfp_csr & VFP_CSR_WRITABLE_MASK)
+            }
+            0x3A..=0x41 => {
+                if !self.state.simd_en {
+                    return Err(ExecError::Architectural {
+                        vector: 6,
+                        error_code: 0,
+                    });
+                }
+                let mask = ((index - 0x3A) / 2) as usize;
+                if (index - 0x3A) & 1 != 0 {
+                    Ok((self.state.vmask[mask] >> 32) as u32)
+                } else {
+                    Ok(self.state.vmask[mask] as u32)
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn write_control_register(&mut self, index: u32, value: u32) -> Result<(), ExecError> {
+        if index <= 0x1F {
+            return Err(ExecError::Architectural {
+                vector: 2,
+                error_code: 0,
+            });
+        }
+        if (0x1_0000..=0x1_01FF).contains(&index) {
+            if self.state.cpl != 0 {
+                return Err(ExecError::Architectural {
+                    vector: 2,
+                    error_code: 0,
+                });
+            }
+            let vector = ((index - 0x1_0000) / 2) as usize;
+            if (index - 0x1_0000) & 1 == 0 {
+                self.state.gates[vector].handler = value;
+            } else {
+                self.state.gates[vector].attr = value & 0x1F;
+            }
+            return Ok(());
+        }
+        if !(0x20..=0x41).contains(&index) {
+            return Err(ExecError::Architectural {
+                vector: 1,
+                error_code: 0,
+            });
+        }
+        if (0x20..=0x27).contains(&index) && self.state.cpl != 0 {
+            return Err(ExecError::Architectural {
+                vector: 2,
+                error_code: 0,
+            });
+        }
+        match index {
+            0x20 => {
+                if self.state.write_cms(value) {
+                    self.tlb.clear();
+                }
+            }
+            0x21 => self.state.trap_eip = value,
+            0x22 | 0x23 | 0x38 => {
+                return Err(ExecError::Architectural {
+                    vector: 2,
+                    error_code: 0,
+                });
+            }
+            0x24 => self.state.timer_count = value,
+            0x25 => self.state.timer_compare = value,
+            0x26 => {
+                let vector = (value >> TIMER_VECTOR_SHIFT) & 0xFF;
+                if value & TIMER_IRQ_ENABLE != 0 && vector < 16 {
+                    return Err(ExecError::Architectural {
+                        vector: 2,
+                        error_code: 0,
+                    });
+                }
+                let old_pending = self.state.timer_ctrl & TIMER_PENDING;
+                let pending = if value & TIMER_PENDING != 0 {
+                    0
+                } else {
+                    old_pending
+                };
+                self.state.timer_ctrl = (value & TIMER_WRITABLE_MASK) | pending;
+            }
+            0x27 => {
+                self.state.pt_base = value & 0xFFFF_F000;
+                self.tlb.clear();
+            }
+            0x28 => self.state.dbg_ctrl = value & 0xFFFF,
+            0x29..=0x37 => self.state.dbg_addr[(index - 0x29) as usize] = value,
+            0x39 => {
+                if !self.state.simd_en {
+                    return Err(ExecError::Architectural {
+                        vector: 6,
+                        error_code: 0,
+                    });
+                }
+                self.state.vfp_csr = value & VFP_CSR_WRITABLE_MASK;
+            }
+            0x3A..=0x41 => {
+                if !self.state.simd_en {
+                    return Err(ExecError::Architectural {
+                        vector: 6,
+                        error_code: 0,
+                    });
+                }
+                let mask = ((index - 0x3A) / 2) as usize;
+                let half = (index - 0x3A) & 1 != 0;
+                if half {
+                    self.state.vmask[mask] =
+                        (self.state.vmask[mask] & 0x0000_0000_FFFF_FFFF) | (u64::from(value) << 32);
+                } else {
+                    self.state.vmask[mask] =
+                        (self.state.vmask[mask] & 0xFFFF_FFFF_0000_0000) | u64::from(value);
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn software_gate_allowed(&self, vector: u8) -> bool {
+        let gate = self.state.gates[vector as usize];
+        gate.enabled() && self.state.cpl <= gate.dpl() && gate.target_cpl() <= self.state.cpl
+    }
+
+    fn execute_ldcr(&mut self, operands: &[Operand], next_eip: u32) -> Result<u32, ExecError> {
+        let index = self.read_data(operands[0], 32, next_eip, None)?;
+        let value = self.read_control_register(index)?;
+        self.write_destination(operands[1], 32, value, next_eip, None)?;
+        Ok(next_eip)
+    }
+
+    fn execute_stcr(&mut self, operands: &[Operand], next_eip: u32) -> Result<u32, ExecError> {
+        let value = self.read_data(operands[0], 32, next_eip, None)?;
+        let index = self.read_data(operands[1], 32, next_eip, None)?;
+        self.write_control_register(index, value)?;
+        Ok(next_eip)
+    }
+
+    fn execute_int(&mut self, operand: Operand, next_eip: u32) -> Result<u32, ExecError> {
+        let vector = (self.read_data(operand, 8, next_eip, None)? & 0xFF) as u8;
+        if vector == 6 || !self.software_gate_allowed(vector) {
+            return Err(ExecError::Architectural {
+                vector: 2,
+                error_code: 0,
+            });
+        }
+        if vector == 5 {
+            self.state.dbg_status = 0;
+        }
+        Err(ExecError::SoftwareTrap {
+            vector,
+            return_eip: next_eip,
+        })
+    }
+
+    fn execute_bp(&mut self, next_eip: u32) -> Result<u32, ExecError> {
+        if !self.software_gate_allowed(5) {
+            return Err(ExecError::Architectural {
+                vector: 2,
+                error_code: 0,
+            });
+        }
+        self.state.dbg_status = 0;
+        Err(ExecError::SoftwareTrap {
+            vector: 5,
+            return_eip: next_eip,
+        })
+    }
+
+    fn execute_iret(&mut self) -> Result<u32, ExecError> {
+        if self.state.ret_cpl < self.state.cpl {
+            return Err(ExecError::Architectural {
+                vector: 2,
+                error_code: 0,
+            });
+        }
+        self.state.cpl = self.state.ret_cpl;
+        self.state.gie = self.state.saved_gie;
+        Ok(self.state.trap_eip)
     }
 
     fn execute(&mut self, instruction: &Instruction, next_eip: u32) -> Result<u32, ExecError> {
@@ -874,9 +1515,176 @@ impl<H: HostConsole> Emulator<H> {
                 self.execute_ret(Some(immediate), next_eip)
             }
             S::Cmpxchg => self.execute_cmpxchg(operands, next_eip),
+            S::Ldcr => self.execute_ldcr(operands, next_eip),
+            S::Stcr => self.execute_stcr(operands, next_eip),
+            S::Int => self.execute_int(operands[0], next_eip),
+            S::Iret => self.execute_iret(),
+            S::TlbInv => {
+                if self.state.cpl != 0 {
+                    return Err(ExecError::Architectural {
+                        vector: 2,
+                        error_code: 0,
+                    });
+                }
+                self.tlb.clear();
+                Ok(next_eip)
+            }
+            S::TlbInvVa => {
+                if self.state.cpl != 0 {
+                    return Err(ExecError::Architectural {
+                        vector: 2,
+                        error_code: 0,
+                    });
+                }
+                let address = self.read_data(operands[0], 32, next_eip, None)?;
+                self.tlb.invalidate_va(address);
+                Ok(next_eip)
+            }
+            S::Bp => self.execute_bp(next_eip),
             S::Nop => Ok(next_eip),
-            other => Err(ExecError::Unimplemented(Opcode::Scalar(other))),
         }
+    }
+
+    fn pending_hardware_interrupt(&self) -> Option<(u8, bool)> {
+        let timer_enabled = self.state.timer_ctrl & TIMER_PENDING != 0
+            && self.state.timer_ctrl & TIMER_IRQ_ENABLE != 0;
+        let timer_vector = ((self.state.timer_ctrl >> TIMER_VECTOR_SHIFT) & 0xFF) as u8;
+        for vector in 16u16..=255 {
+            let vector = vector as u8;
+            let timer_here = timer_enabled && timer_vector == vector;
+            let external_here = self.pending_external.contains(&vector);
+            if !(timer_here || external_here) {
+                continue;
+            }
+            let gate = self.state.gates[vector as usize];
+            if self.state.gie && gate.enabled() && gate.target_cpl() <= self.state.cpl {
+                return Some((vector, timer_here));
+            }
+        }
+        None
+    }
+
+    fn enter_trap(
+        &mut self,
+        vector: u8,
+        error_code: u32,
+        return_eip: u32,
+        page_fault_address: Option<u32>,
+    ) {
+        let gate = self.state.gates[vector as usize];
+        let old_cpl = self.state.cpl;
+        let old_gie = self.state.gie;
+        self.state.trap_eip = return_eip;
+        self.state.ret_cpl = old_cpl;
+        self.state.saved_gie = old_gie;
+        self.state.cpl = gate.target_cpl();
+        self.state.gie = false;
+        self.state.trap_cause = (error_code << 8) | u32::from(vector);
+        if vector == 3 {
+            if let Some(address) = page_fault_address {
+                self.state.pf_addr = address;
+            }
+        }
+        self.state.eip = gate.handler;
+    }
+
+    fn raise_exception(
+        &mut self,
+        vector: u8,
+        error_code: u32,
+        instruction_address: u32,
+        return_eip: u32,
+        page_fault_address: Option<u32>,
+    ) -> StepOutcome {
+        let gate = self.state.gates[vector as usize];
+        if !gate.enabled() || gate.target_cpl() > self.state.cpl {
+            return self.enter_fatal(FatalReason::Architectural {
+                vector,
+                error_code,
+                instruction_address,
+            });
+        }
+        self.enter_trap(vector, error_code, return_eip, page_fault_address);
+        StepOutcome::TrapDelivered(TrapInfo {
+            vector,
+            error_code,
+            instruction_address,
+            return_eip,
+            page_fault_address,
+        })
+    }
+
+    fn execute_debug_status(&self, address: u32) -> Option<u32> {
+        if self.state.cpl != 3 || !self.state.dbg_en {
+            return None;
+        }
+        let mut status = 0u32;
+        for offset in 0..5 {
+            let bit = 1u32 << (1 + offset);
+            if self.state.dbg_ctrl & bit != 0
+                && self.state.dbg_addr[10 + offset as usize] == address
+            {
+                status |= bit;
+            }
+        }
+        (status != 0).then_some(status)
+    }
+
+    fn range_contains(range: (u32, u8), address: u32) -> bool {
+        (0..u32::from(range.1)).any(|offset| range.0.wrapping_add(offset) == address)
+    }
+
+    fn post_debug_status(&self) -> Option<u32> {
+        if self.state.cpl != 3 || !self.state.dbg_en {
+            return None;
+        }
+        let mut status = 0u32;
+        for offset in 0..5usize {
+            let read_bit = 1u32 << (11 + offset);
+            let read_address = self.state.dbg_addr[offset];
+            if self.state.dbg_ctrl & read_bit != 0
+                && self
+                    .data_reads
+                    .iter()
+                    .any(|range| Self::range_contains(*range, read_address))
+            {
+                status |= read_bit;
+            }
+            let write_bit = 1u32 << (6 + offset);
+            let write_address = self.state.dbg_addr[5 + offset];
+            if self.state.dbg_ctrl & write_bit != 0
+                && self
+                    .data_writes
+                    .iter()
+                    .any(|range| Self::range_contains(*range, write_address))
+            {
+                status |= write_bit;
+            }
+        }
+        if self.state.dbg_ctrl & 1 != 0 {
+            status |= 1;
+        }
+        (status != 0).then_some(status)
+    }
+
+    fn after_instruction(&mut self, address: u32, start_cpl: u8) -> StepOutcome {
+        if let Some(code) = self.host_device.pending_exit.take() {
+            self.host_device.pending_break = false;
+            self.shutdown = Some(code);
+            return StepOutcome::Stopped(StopReason::Shutdown { code });
+        }
+        if self.host_device.pending_break {
+            self.host_device.pending_break = false;
+            return StepOutcome::Stopped(StopReason::HostBreakpoint);
+        }
+        if start_cpl == 3 && self.state.cpl == 3 {
+            if let Some(status) = self.post_debug_status() {
+                self.state.dbg_status = status;
+                let return_eip = self.state.eip;
+                return self.raise_exception(5, 0, address, return_eip, None);
+            }
+        }
+        StepOutcome::Retired
     }
 
     /// Advance by one boundary action or one instruction.
@@ -892,57 +1700,93 @@ impl<H: HostConsole> Emulator<H> {
         if self.breakpoints.contains(&address) {
             return StepOutcome::Stopped(StopReason::AddressBreakpoint { address });
         }
+
+        if let Some((vector, from_timer)) = self.pending_hardware_interrupt() {
+            if from_timer {
+                self.state.timer_ctrl &= !TIMER_PENDING;
+            } else {
+                self.pending_external.remove(&vector);
+            }
+            self.enter_trap(vector, 0, address, None);
+            return StepOutcome::InterruptDelivered { vector };
+        }
+
+        let start_cpl = self.state.cpl;
+        self.data_reads.clear();
+        self.data_writes.clear();
+        self.host_device.pending_exit = None;
+        self.host_device.pending_break = false;
+
         let (instruction, length) = match self.fetch_instruction(address) {
             Ok(fetched) => fetched,
             Err(FetchError::Bus(error)) => {
                 return self.enter_fatal(FatalReason::Bus(error));
             }
+            Err(FetchError::PageFault {
+                address: pf_address,
+                error_code,
+            }) => {
+                return self.raise_exception(3, error_code, address, address, Some(pf_address));
+            }
             Err(FetchError::Undecodable) => {
-                return self.enter_fatal(FatalReason::Architectural {
-                    vector: 1,
-                    error_code: 0,
-                    instruction_address: address,
-                });
+                return self.raise_exception(1, 0, address, address, None);
             }
         };
+
+        if let Some(status) = self.execute_debug_status(address) {
+            self.state.dbg_status = status;
+            return self.raise_exception(5, 0, address, address, None);
+        }
+
         let next_eip = address.wrapping_add(length as u32);
-        self.host_device.pending_exit = None;
-        self.host_device.pending_break = false;
         if let Some(predicate) = instruction.predicate {
             if !condition_holds(predicate, &self.state) {
                 self.state.eip = next_eip;
                 self.instructions_retired += 1;
-                return StepOutcome::Retired;
+                return self.after_instruction(address, start_cpl);
             }
         }
+
         match self.execute(&instruction, next_eip) {
             Ok(target_eip) => {
                 self.state.eip = target_eip;
                 self.instructions_retired += 1;
-                if let Some(code) = self.host_device.pending_exit.take() {
-                    self.host_device.pending_break = false;
-                    self.shutdown = Some(code);
-                    return StepOutcome::Stopped(StopReason::Shutdown { code });
-                }
-                if self.host_device.pending_break {
-                    self.host_device.pending_break = false;
-                    return StepOutcome::Stopped(StopReason::HostBreakpoint);
-                }
-                StepOutcome::Retired
+                self.after_instruction(address, start_cpl)
             }
-            Err(error) => {
+            Err(ExecError::SoftwareTrap { vector, return_eip }) => {
                 self.host_device.pending_exit = None;
                 self.host_device.pending_break = false;
-                let reason = match error {
-                    ExecError::Bus(error) => FatalReason::Bus(error),
-                    ExecError::Architectural { vector, error_code } => FatalReason::Architectural {
-                        vector,
-                        error_code,
-                        instruction_address: address,
-                    },
-                    ExecError::Unimplemented(opcode) => FatalReason::Unimplemented(opcode),
-                };
-                self.enter_fatal(reason)
+                self.enter_trap(vector, 0, return_eip, None);
+                StepOutcome::TrapDelivered(TrapInfo {
+                    vector,
+                    error_code: 0,
+                    instruction_address: address,
+                    return_eip,
+                    page_fault_address: None,
+                })
+            }
+            Err(ExecError::Architectural { vector, error_code }) => {
+                self.host_device.pending_exit = None;
+                self.host_device.pending_break = false;
+                self.raise_exception(vector, error_code, address, address, None)
+            }
+            Err(ExecError::PageFault {
+                address: pf_address,
+                error_code,
+            }) => {
+                self.host_device.pending_exit = None;
+                self.host_device.pending_break = false;
+                self.raise_exception(3, error_code, address, address, Some(pf_address))
+            }
+            Err(ExecError::Bus(error)) => {
+                self.host_device.pending_exit = None;
+                self.host_device.pending_break = false;
+                self.enter_fatal(FatalReason::Bus(error))
+            }
+            Err(ExecError::Unimplemented(opcode)) => {
+                self.host_device.pending_exit = None;
+                self.host_device.pending_break = false;
+                self.enter_fatal(FatalReason::Unimplemented(opcode))
             }
         }
     }

@@ -250,8 +250,7 @@ trap/debug state.
 
 - The CLI loads exactly one flat binary at `--load-address` (default 0) and
   starts at `--entry` (default load address), with optional `--break`
-  addresses, `--trace`, and `--dump-state`. `--timer-ticks-per-step` is
-  accepted only once the Stage 2 timer exists; the Stage 1 CLI rejects it.
+  addresses, `--timer-ticks-per-step`, `--trace`, and `--dump-state`.
 - There is no instruction-count limit or `--max-steps` option. Execution
   continues until a guest/host stop, an address breakpoint, a fatal
   condition, or user interruption.
@@ -361,21 +360,21 @@ proceed without another question.
 
 ## Current state and next milestone
 
-- **Current state:** Stage 1 is implemented and tested. The Cargo workspace
-  contains `neocisc32-emu` (library) and `neocisc32-emulator` (CLI). All
-  Volume 1 base-integer schemas, explicit flag rules, sparse RAM, host MMIO
-  console/shutdown/break, host breakpoints, flat-image loading, and precise
-  base-exception/fatal behavior are present. The workspace has 52 tests,
-  including assembler-built program tests and CLI integration tests.
-  Privileged instructions, gates/traps, timer, MMU/TLB, debug, interrupts,
-  and SIMD are not implemented yet; valid instructions from those groups stop
-  with the emulator's `Unimplemented` fatal reason. There is no runtime reset
-  or instruction-count limit.
-- **Next milestone:** Stage 2, complete scalar privileged architecture. Build
-  the control-register/gate/trap state first, then timer and MMU/TLB, debug,
-  and external interrupt injection. Preserve the Stage 1 base integer tests
-  while changing architectural exceptions from fatal fallback to handler
-  delivery. Do not add SIMD before Stage 2 is green.
+- **Current state:** Stages 1 and 2 are implemented and tested. The Cargo
+  workspace contains `neocisc32-emu` (library) and `neocisc32-emulator`
+  (CLI). All 55 scalar schemas execute: base integer behavior, control
+  registers, gates/traps, software and hardware interrupts, core timer,
+  two-level MMU/TLB, and CPL 3 debug support. The Stage 2 workspace has 94
+  tests, including assembler-built programs, paging/TLB fault tests, timer
+  and interrupt delivery, debug priority tests, and CLI integration tests.
+  SIMD is not implemented; valid vector instructions stop with the
+  emulator's `Unimplemented` fatal reason. There is no runtime reset or
+  instruction-count limit.
+- **Next milestone:** Stage 3, complete SIMD architecture: vector state,
+  masks, all 59 VOPs, SIMD_EN/#VC, vector memory rules, integer lane
+  operations, IEEE-754 software floating point, conversions, and constants.
+  Preserve the scalar suite while adding the vector implementation. Do not
+  claim Stage 3 until the complete vector and floating-point matrices pass.
 - **Dependency handoff:** the assembler repository at commit `375fd45`
   exposes `neocisc32-isa` version 0.2.0 with `decode_one`, typed instructions,
   and the full 55+59 table set; use it rather than copying its tables.

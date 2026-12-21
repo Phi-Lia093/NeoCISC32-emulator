@@ -9,9 +9,10 @@ decoding, operand types, opcode tables, and architectural metadata.
 
 ## Status
 
-**Stage 1 is implemented:** single-core base-integer execution, sparse RAM,
-the host-control page, and the flat-image CLI. Stages 2 and 3 remain the
-planned privileged and SIMD work. This README, [CLAUDE.md](CLAUDE.md), and
+**Stages 1 and 2 are implemented:** complete base-integer and privileged
+scalar execution, sparse RAM, host-control page, gates and traps, timer,
+MMU/TLB, debug support, external interrupt injection, and the flat-image CLI.
+Stage 3 (SIMD) remains planned. This README, [CLAUDE.md](CLAUDE.md), and
 [docs/DESIGN.md](docs/DESIGN.md) define the implemented behavior and the
 remaining contract.
 
@@ -41,7 +42,7 @@ NeoCISC32-emulator/
     neocisc32-emu/                   reusable emulator library
       src/emulator.rs                step loop and base-integer execution
       src/memory.rs, host.rs         sparse RAM and host-control device
-      src/flags.rs, state.rs         flag rules and machine state
+      src/flags.rs, state.rs, tlb.rs flag rules, machine state, translation cache
       tests/                         architectural integration tests
     neocisc32-emulator/              command-line frontend
       src/main.rs                    file/argument handling and reports
@@ -49,8 +50,8 @@ NeoCISC32-emulator/
   CLAUDE.md
 ```
 
-- `neocisc32-emu` owns CPU state, physical memory, execution, and the
-  host-control device; later stages add traps, timers, debug, and vector
+- `neocisc32-emu` owns CPU state, physical memory, execution, traps, timers,
+  debug state, MMU/TLB, and the host-control device; Stage 3 adds vector
   state here. It depends on `neocisc32-isa` and has no CLI or file-loading
   logic.
 - `neocisc32-emulator` is the `neocisc32-emulator` binary. It loads the flat
@@ -75,6 +76,7 @@ neocisc32-emulator [options] IMAGE.bin
   --entry ADDR                 Initial EIP (default: load address)
   --memory-size BYTES          Installed RAM size (default 64MiB)
   --break ADDR                 Host breakpoint address; repeatable
+  --timer-ticks-per-step N     Timer ticks after each retired instruction (default 0)
   --trace                      Trace execution to standard error
   --dump-state                 Print final architectural state to standard error
   --version
@@ -94,8 +96,7 @@ code is reported in the final status; it is not used as the process exit
 code. There is no instruction-count limit: execution continues until a host
 shutdown/breakpoint request, a host address breakpoint, or a fatal condition.
 
-The timer tick option `--timer-ticks-per-step` and the `tick_timer` API are
-part of Stage 2 and are not accepted by the Stage 1 CLI.
+The `tick_timer` and `raise_interrupt` APIs are available to library hosts.
 
 ## Host-control MMIO page
 
@@ -128,24 +129,26 @@ architectural exception/debug state.
 
 ## Execution model
 
-- The library exposes a `step()` operation. In Stage 1 it executes one
-  instruction or reports a host stop/fatal condition; later stages add
-  interrupt/trap delivery as boundary actions that do not retire an
-  instruction.
-- Stage 1 has no gates or architectural trap handlers. `#UD`, `#DE`, and
-  misaligned locked `CMPXCHG` `#GP` are reported as a fatal architectural
-  state at the faulting EIP. Stage 2 replaces this fallback with configured
-  handler delivery and adds the timer/MMU/debug architecture.
-- Stages 2 and 3 add explicit `tick_timer(n)`, optional CLI ticks, and the
-  remaining privileged and SIMD state. No wall-clock timing is used.
+- The library exposes a `step()` operation that executes one instruction,
+  delivers one eligible hardware interrupt, or reports a trap/host/fatal
+  outcome at the architectural boundary. Synchronous exceptions and software
+  traps enter their configured gates; an unusable gate or a disabled
+  synchronous-exception handler becomes fatal architectural state.
+- `tick_timer(n)` advances the core timer explicitly and external hardware
+  interrupt lines are queued with `raise_interrupt`. The CLI's
+  `--timer-ticks-per-step N` adds N ticks after each retired instruction. No
+  wall-clock timing is used.
+- The two-level MMU, TLB invalidation, A/D updates, CPL 3 single-step and
+  execute/data debug breakpoints, gates, software `INT`/`BP`/`IRET`, and
+  timer interrupt delivery follow the scalar architecture.
 - Physical memory is sparse 4 KiB RAM, zero-initialized on demand, within a
   configured capacity. Access outside installed RAM and outside the host
   control page stops with `BusError`.
 - Host prefetch breakpoints (`--break`) and the guest `HOST_BREAK` request are
   separate from the architecture's CPL 3 debug registers and `#DB` mechanism.
-- A valid system or vector instruction that has not reached its implementation
-  stage decodes through `neocisc32-isa` but stops with the emulator's
-  `Unimplemented` fatal reason. It is not misreported as an ISA `#UD`.
+- A valid vector instruction that has not reached Stage 3 decodes through
+  `neocisc32-isa` but stops with the emulator's `Unimplemented` fatal reason.
+  It is not misreported as an ISA `#UD`.
 
 The detailed API, boundary ordering, memory rules, exception priority, stage
 plan, and acceptance matrix are in [docs/DESIGN.md](docs/DESIGN.md).

@@ -148,6 +148,31 @@ fn command_line_and_loading_errors_exit_two() {
 }
 
 #[test]
+fn timer_ticks_per_step_drives_a_guest_timer_interrupt_handler() {
+    let image = assemble(
+        "\
+        LEA [EIP+handler],r1
+        STCR r1,imm32 10040H
+        STCR imm32 1H,imm32 10041H
+        STCR imm32 0H,imm32 24H
+        STCR imm32 2H,imm32 25H
+        STCR imm32 00002005H,imm32 26H
+        STCR imm32 10H,imm32 20H
+    wait:
+        JMP wait
+    handler:
+        MOV imm32 0H,r1
+        MOV r1,mem32 [FFFFF00CH]
+        ",
+    );
+    let (status, stdout, stderr) = run_image(&image, &["--timer-ticks-per-step=1"]);
+    assert_eq!(status, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("guest shutdown with code 0"));
+    assert!(stderr.contains("after "));
+}
+
+#[test]
 fn trace_dump_help_and_equals_options_are_deterministic() {
     let image = assemble(
         "\
@@ -171,6 +196,9 @@ fn trace_dump_help_and_equals_options_are_deterministic() {
     assert!(stderr.contains("trace: EIP=00000100H retired=1 outcome=retired EIP=00000107H"));
     assert!(stderr.contains("state: EIP=00000117H EFLAGS=00000000H"));
     assert!(stderr.contains("r01=00000001H"));
+    assert!(
+        stderr.contains("privileged: CPL=0 GIE=0 PE=0 RET_CPL=0 SAVED_GIE=0 DBG_EN=0 SIMD_EN=0")
+    );
     assert!(stderr.contains("guest shutdown with code 0 after 3 retired instruction(s)"));
 
     let (status, stdout, stderr) = run_raw(&["--help"]);

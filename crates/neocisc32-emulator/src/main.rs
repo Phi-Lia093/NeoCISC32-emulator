@@ -28,6 +28,7 @@ struct Options {
     entry: Option<u32>,
     memory_size: u32,
     breakpoints: Vec<u32>,
+    timer_ticks_per_step: u64,
     trace: bool,
     dump_state: bool,
 }
@@ -40,6 +41,7 @@ impl Default for Options {
             entry: None,
             memory_size: DEFAULT_MEMORY_SIZE,
             breakpoints: Vec::new(),
+            timer_ticks_per_step: 0,
             trace: false,
             dump_state: false,
         }
@@ -55,13 +57,15 @@ enum ParseResult {
 fn usage() -> &'static str {
     "Usage: neocisc32-emulator [options] IMAGE.bin
 
-Run a flat NeoCISC32 v1.0.0 base-integer image.
+Run a flat NeoCISC32 v1.0.0 image.
 
 Options:
   --load-address ADDR     Physical address for the image (default 0)
   --entry ADDR            Initial EIP (default: load address)
   --memory-size BYTES     Installed RAM size (default 67108864)
   --break ADDR            Host breakpoint; stop before fetching there (repeatable)
+  --timer-ticks-per-step N
+                          Timer ticks after each retired instruction (default 0)
   --trace                 Trace step boundaries to standard error
   --dump-state            Print final architectural state to standard error
   --version               Print the version
@@ -75,7 +79,7 @@ condition occurs.
 "
 }
 
-fn parse_number(text: &str) -> Option<u32> {
+fn parse_unsigned(text: &str) -> Option<u64> {
     if text.is_empty() {
         return None;
     }
@@ -83,15 +87,15 @@ fn parse_number(text: &str) -> Option<u32> {
         if hex.is_empty() {
             return None;
         }
-        return u32::from_str_radix(hex, 16).ok();
+        return u64::from_str_radix(hex, 16).ok();
     }
     if let Some(hex) = text.strip_suffix('H').or_else(|| text.strip_suffix('h')) {
         if hex.is_empty() {
             return None;
         }
-        return u32::from_str_radix(hex, 16).ok();
+        return u64::from_str_radix(hex, 16).ok();
     }
-    text.parse::<u32>().ok()
+    text.parse::<u64>().ok()
 }
 
 fn parse_arguments() -> Result<ParseResult, String> {
@@ -126,7 +130,7 @@ fn parse_arguments() -> Result<ParseResult, String> {
         };
         let needs_value = matches!(
             name,
-            "--load-address" | "--entry" | "--memory-size" | "--break"
+            "--load-address" | "--entry" | "--memory-size" | "--break" | "--timer-ticks-per-step"
         );
         if !needs_value {
             return Err(format!("unknown option {argument:?}"));
@@ -137,8 +141,14 @@ fn parse_arguments() -> Result<ParseResult, String> {
                 .next()
                 .ok_or_else(|| format!("option {name} needs a value"))?,
         };
-        let parsed = parse_number(&value)
+        let parsed = parse_unsigned(&value)
             .ok_or_else(|| format!("invalid numeric value {value:?} for {name}"))?;
+        if name == "--timer-ticks-per-step" {
+            options.timer_ticks_per_step = parsed;
+            continue;
+        }
+        let parsed = u32::try_from(parsed)
+            .map_err(|_| format!("numeric value {value:?} for {name} is too large"))?;
         match name {
             "--load-address" => options.load_address = parsed,
             "--entry" => options.entry = Some(parsed),
@@ -194,6 +204,32 @@ fn dump_state(emulator: &Emulator<StdoutConsole>) {
         }
         eprintln!("{line}");
     }
+    eprintln!(
+        "privileged: CPL={} GIE={} PE={} RET_CPL={} SAVED_GIE={} DBG_EN={} SIMD_EN={}",
+        state.cpl,
+        u8::from(state.gie),
+        u8::from(state.pe),
+        state.ret_cpl,
+        u8::from(state.saved_gie),
+        u8::from(state.dbg_en),
+        u8::from(state.simd_en),
+    );
+    eprintln!(
+        "trap: EIP={:08X}H CAUSE={:08X}H PF_ADDR={:08X}H",
+        state.trap_eip, state.trap_cause, state.pf_addr
+    );
+    eprintln!(
+        "timer: COUNT={:08X}H COMPARE={:08X}H CTRL={:08X}H PT_BASE={:08X}H",
+        state.timer_count, state.timer_compare, state.timer_ctrl, state.pt_base
+    );
+    eprintln!(
+        "debug: CTRL={:08X}H STATUS={:08X}H",
+        state.dbg_ctrl, state.dbg_status
+    );
+    eprintln!(
+        "vector: VFP_CSR={:08X}H VMASK={:016X}{:016X}{:016X}{:016X}",
+        state.vfp_csr, state.vmask[0], state.vmask[1], state.vmask[2], state.vmask[3]
+    );
 }
 
 fn run(options: Options) -> ExitCode {
@@ -234,7 +270,11 @@ fn run(options: Options) -> ExitCode {
             );
         }
         match &outcome {
-            StepOutcome::Retired => {}
+            StepOutcome::Retired => {
+                if options.timer_ticks_per_step > 0 {
+                    emulator.tick_timer(options.timer_ticks_per_step);
+                }
+            }
             StepOutcome::Stopped(reason) => {
                 if options.dump_state {
                     dump_state(&emulator);
@@ -255,17 +295,7 @@ fn run(options: Options) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            StepOutcome::TrapDelivered(info) => {
-                eprintln!(
-                    "{PROGRAM}: internal error: trap {} delivered in Stage 1",
-                    info.vector
-                );
-                return ExitCode::from(1);
-            }
-            StepOutcome::InterruptDelivered { vector } => {
-                eprintln!("{PROGRAM}: internal error: interrupt {vector} delivered in Stage 1");
-                return ExitCode::from(1);
-            }
+            StepOutcome::TrapDelivered(_) | StepOutcome::InterruptDelivered { .. } => {}
         }
     }
 }

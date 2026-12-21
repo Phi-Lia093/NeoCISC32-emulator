@@ -157,3 +157,21 @@ impl fmt::Display for LoadError {
 }
 
 impl std::error::Error for LoadError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterruptError {
+    InvalidVector(u8),
+}
+
+impl fmt::Display for InterruptError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidVector(vector) => write!(
+                formatter,
+                "external interrupt vector {vector} is outside the hardware range 16..=255"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InterruptError {}

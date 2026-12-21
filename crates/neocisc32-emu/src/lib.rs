@@ -12,11 +12,13 @@ mod flags;
 mod host;
 mod memory;
 mod state;
+mod tlb;
 
 pub use emulator::{Emulator, EmulatorConfig, DEFAULT_MEMORY_SIZE};
 pub use error::{
-    AccessKind, BusError, ConfigError, FatalReason, LoadError, StepOutcome, StopReason, TrapInfo,
+    AccessKind, BusError, ConfigError, FatalReason, InterruptError, LoadError, StepOutcome,
+    StopReason, TrapInfo,
 };
 pub use host::{HostConsole, HOST_ID_VALUE, HOST_STATUS_TX_READY};
 pub use memory::{Memory, HOST_PAGE_BASE, MAX_MEMORY_SIZE, PAGE_SIZE};
-pub use state::{MachineState, CF, DEFINED_FLAGS_MASK, OF, PF, SF, ZF};
+pub use state::{Gate, MachineState, CF, DEFINED_FLAGS_MASK, OF, PF, SF, ZF};
