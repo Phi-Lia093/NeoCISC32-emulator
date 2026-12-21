@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/neocisc32-emu",
+    "crates/neocisc32-emulator",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.79"
+license = "GPL-3.0-only"
+authors = ["PhiLia093"]
+repository = "https://github.com/Phi-Lia093/NeoCISC32-emulator"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

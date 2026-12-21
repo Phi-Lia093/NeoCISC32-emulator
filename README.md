@@ -2,17 +2,18 @@
 
 `NeoCISC32-emulator` is the Rust architectural emulator for the
 [NeoCISC32 instruction set architecture](https://github.com/Phi-Lia093/NeoCISC32),
-revision 1.0.0. It will execute flat binary images produced by
+revision 1.0.0. It executes flat binary images produced by
 [NeoCISC32-assembler](https://github.com/Phi-Lia093/NeoCISC32-assembler) and
-reuse the assembler repository's `neocisc32-isa` crate for instruction
+uses the assembler repository's `neocisc32-isa` crate for instruction
 decoding, operand types, opcode tables, and architectural metadata.
 
 ## Status
 
-The repository is at the **design-baseline stage**. There is no emulator code
-yet. This README, [CLAUDE.md](CLAUDE.md), and [docs/DESIGN.md](docs/DESIGN.md)
-define the agreed scope, crate boundary, host-control ABI, execution model,
-and delivery order.
+**Stage 1 is implemented:** single-core base-integer execution, sparse RAM,
+the host-control page, and the flat-image CLI. Stages 2 and 3 remain the
+planned privileged and SIMD work. This README, [CLAUDE.md](CLAUDE.md), and
+[docs/DESIGN.md](docs/DESIGN.md) define the implemented behavior and the
+remaining contract.
 
 ## Scope
 
@@ -31,37 +32,41 @@ single-core machine. It does not model pipeline timing, caches, speculative
 execution, or an external interrupt controller. The ISA manual defines
 architectural results, not cycle timing.
 
-## Workspace plan
+## Workspace
 
 ```text
 NeoCISC32-emulator/
   Cargo.toml                         workspace
   crates/
     neocisc32-emu/                   reusable emulator library
-      src/                           machine, memory, execution units, host ABI
-      tests/                         architectural tests
+      src/emulator.rs                step loop and base-integer execution
+      src/memory.rs, host.rs         sparse RAM and host-control device
+      src/flags.rs, state.rs         flag rules and machine state
+      tests/                         architectural integration tests
     neocisc32-emulator/              command-line frontend
       src/main.rs                    file/argument handling and reports
   docs/DESIGN.md
   CLAUDE.md
 ```
 
-- `neocisc32-emu` owns CPU state, physical memory, execution, traps, timers,
-  debug state, vector state, and the host-control device. It depends on
-  `neocisc32-isa`. It has no CLI or file-loading logic.
+- `neocisc32-emu` owns CPU state, physical memory, execution, and the
+  host-control device; later stages add traps, timers, debug, and vector
+  state here. It depends on `neocisc32-isa` and has no CLI or file-loading
+  logic.
 - `neocisc32-emulator` is the `neocisc32-emulator` binary. It loads the flat
   image, configures the library, runs it, and prints console/report output.
 
-The planned runtime dependency on the assembler repository is:
+The runtime dependency on the assembler repository is:
 
 ```toml
 neocisc32-isa = { path = "../NeoCISC32-assembler/crates/neocisc32-isa" }
 ```
 
 The tooling workspace is GPLv3, as is this repository. No third-party Rust
-crates are planned for the emulator.
+crates are used by the emulator; the assembler is a development-only test
+dependency.
 
-## Planned command line
+## Command line
 
 ```text
 neocisc32-emulator [options] IMAGE.bin
@@ -69,9 +74,7 @@ neocisc32-emulator [options] IMAGE.bin
   --load-address ADDR          Physical address for the flat image (default 0)
   --entry ADDR                 Initial EIP (default: load address)
   --memory-size BYTES          Installed RAM size (default 64MiB)
-  --max-steps N                Instruction budget (default 1,000,000)
   --break ADDR                 Host breakpoint address; repeatable
-  --timer-ticks-per-step N     Timer ticks after each retired instruction (default 0)
   --trace                      Trace execution to standard error
   --dump-state                 Print final architectural state to standard error
   --version
@@ -88,7 +91,11 @@ The CLI returns 0 for a normal simulation stop, even when a guest shutdown
 request carries a nonzero code. It returns 1 for a fatal architectural or
 bus error, and 2 for command-line, file, or loading errors. The guest exit
 code is reported in the final status; it is not used as the process exit
-code.
+code. There is no instruction-count limit: execution continues until a host
+shutdown/breakpoint request, a host address breakpoint, or a fatal condition.
+
+The timer tick option `--timer-ticks-per-step` and the `tick_timer` API are
+part of Stage 2 and are not accepted by the Stage 1 CLI.
 
 ## Host-control MMIO page
 
@@ -121,21 +128,24 @@ architectural exception/debug state.
 
 ## Execution model
 
-- The library exposes a `step()` operation that advances by one boundary
-  action: deliver a pending eligible hardware interrupt, execute/trap one
-  instruction and handle its architectural consequences, or report a host
-  stop/fatal condition.
-- Synchronous faults and software traps enter the configured architecture
-  handler in the same step. A trap does not count as a retired instruction.
-  A synchronous exception with no usable gate enters fatal stop.
-- Timer ticks are explicit through `tick_timer(n)`. The CLI's
-  `--timer-ticks-per-step N` adds N ticks after each retired instruction.
-  No wall-clock timing is used.
+- The library exposes a `step()` operation. In Stage 1 it executes one
+  instruction or reports a host stop/fatal condition; later stages add
+  interrupt/trap delivery as boundary actions that do not retire an
+  instruction.
+- Stage 1 has no gates or architectural trap handlers. `#UD`, `#DE`, and
+  misaligned locked `CMPXCHG` `#GP` are reported as a fatal architectural
+  state at the faulting EIP. Stage 2 replaces this fallback with configured
+  handler delivery and adds the timer/MMU/debug architecture.
+- Stages 2 and 3 add explicit `tick_timer(n)`, optional CLI ticks, and the
+  remaining privileged and SIMD state. No wall-clock timing is used.
 - Physical memory is sparse 4 KiB RAM, zero-initialized on demand, within a
   configured capacity. Access outside installed RAM and outside the host
   control page stops with `BusError`.
 - Host prefetch breakpoints (`--break`) and the guest `HOST_BREAK` request are
   separate from the architecture's CPL 3 debug registers and `#DB` mechanism.
+- A valid system or vector instruction that has not reached its implementation
+  stage decodes through `neocisc32-isa` but stops with the emulator's
+  `Unimplemented` fatal reason. It is not misreported as an ISA `#UD`.
 
 The detailed API, boundary ordering, memory rules, exception priority, stage
 plan, and acceptance matrix are in [docs/DESIGN.md](docs/DESIGN.md).
@@ -144,8 +154,20 @@ plan, and acceptance matrix are in [docs/DESIGN.md](docs/DESIGN.md).
 
 Rust 1.79 or newer, edition 2021. On the maintainer's Windows workstation,
 Cargo and rustc are in the MSYS2 UCRT64 toolchain; put
-`C:\msys64\ucrt64\bin` on `PATH` before invoking `cargo.exe`. Build and test
-commands will be added to this section when the Rust workspace is created.
+`C:\msys64\ucrt64\bin` on `PATH` before invoking `cargo.exe`.
+
+From the repository root:
+
+```text
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --workspace
+```
+
+The CLI expects a flat image assembled by `neocisc32-asm`. The tests use the
+assembler library as a development dependency to build small programs; no
+sibling checkout is needed to run the emulator binary.
 
 ## License
 

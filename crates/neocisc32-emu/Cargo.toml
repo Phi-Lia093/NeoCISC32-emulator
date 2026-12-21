@@ -1,0 +1,23 @@
+[package]
+name = "neocisc32-emu"
+description = "Reusable NeoCISC32 v1.0.0 architectural emulator library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "neocisc32_emu"
+path = "src/lib.rs"
+
+[dependencies]
+neocisc32-isa = { path = "../../../NeoCISC32-assembler/crates/neocisc32-isa" }
+
+[dev-dependencies]
+neocisc32-asm = { path = "../../../NeoCISC32-assembler/crates/neocisc32-asm" }
+
+[lints]
+workspace = true

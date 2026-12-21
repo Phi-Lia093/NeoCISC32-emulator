@@ -5,8 +5,9 @@ This document defines the v1.0.0 Rust emulator design for
 behavior. This file records the project's own decisions: library boundary,
 host service contract, execution model, CLI behavior, and delivery plan.
 
-**Status:** design baseline, 2026-12-21. No emulator source or Cargo
-workspace exists yet.
+**Status:** design baseline with **Stage 1 implemented and verified**,
+2026-12-21. Stages 2 and 3 remain planned. The sections below describe the
+full target; where a capability is not in Stage 1, the stage is named.
 
 ## Decisions fixed with the maintainer
 
@@ -89,7 +90,7 @@ The assembler workspace currently has no integration changes for the
 emulator. This design defines the intended dependency direction: emulator →
 `neocisc32-isa`; never the reverse.
 
-## Workspace and API plan
+## Workspace and API
 
 ### Crate layout
 
@@ -99,59 +100,64 @@ crates/
     Cargo.toml
     src/
       lib.rs            public machine/step/state API
-      config.rs         memory/entry/timer configuration
-      memory.rs         sparse RAM, bus adapter, MMIO dispatch
+      emulator.rs       config, step loop, base-integer execution, bus dispatch
+      flags.rs          explicit integer flag and condition rules
+      memory.rs         sparse RAM
       host.rs           host control page and HostConsole output trait
-      state.rs          architectural register/control/vector/debug state
-      execute/
-        mod.rs          typed-instruction dispatch
-        scalar.rs       Volume 1 integer operations and flags
-        system.rs       Volume 2 control/system/MMU/debug behavior
-        vector.rs       Volume 3 vector integer/FP operations
-      float.rs          software IEEE-754 helpers (Stage 3)
-      error.rs          BusError, fatal stop, trap/cause types
+      state.rs          Stage 1 GPRs, EIP, EFLAGS
+      error.rs          Bus/config/load errors, outcomes, fatal/stop types
     tests/
+      binary_ops.rs, data_and_control.rs, cmpxchg.rs, host_and_bus.rs
+      common/mod.rs     shared assembler-backed test helpers
   neocisc32-emulator/
     Cargo.toml
     src/main.rs         CLI argument/file/report handling
+    tests/cli.rs        binary integration tests
 ```
 
-The names are a target decomposition; the API boundary is the requirement:
-library logic has no stdout/stderr/file-argument dependencies, and the CLI has
-no instruction semantics.
+Later stages may split execution into more modules. The API boundary is the
+requirement: library logic has no stdout/stderr/file-argument dependencies,
+and the CLI has no instruction semantics.
 
 ### Public library shape
 
-The following is the intended public shape; exact Rust signatures will be
-fixed with Stage 1 and documented in the crate:
+The implemented Stage 1 shape is:
 
 ```rust
 pub struct EmulatorConfig {
     pub memory_size: u32,             // default 64 MiB; multiple of 4 KiB; <= FFFFF000H
     pub entry: u32,                   // default 0
-    pub host_console: ...,            // output sink trait/object
 }
 
-pub struct Emulator { /* CPU state, memory, TLB, timer, host device */ }
+pub trait HostConsole {
+    fn write_byte(&mut self, byte: u8);
+}
 
-impl Emulator {
+pub struct Emulator<H: HostConsole = Vec<u8>> { /* state, memory, host, ... */ }
+
+impl Emulator<Vec<u8>> {
     pub fn new(config: EmulatorConfig) -> Result<Self, ConfigError>;
+}
+
+impl<H: HostConsole> Emulator<H> {
+    pub fn with_host(config: EmulatorConfig, host: H) -> Result<Self, ConfigError>;
     pub fn load_image(&mut self, address: u32, bytes: &[u8]) -> Result<(), LoadError>;
     pub fn step(&mut self) -> StepOutcome;
-    pub fn tick_timer(&mut self, ticks: u64);
-    pub fn raise_interrupt(&mut self, vector: u8) -> Result<(), InterruptError>;
     pub fn add_breakpoint(&mut self, address: u32);
+    pub fn remove_breakpoint(&mut self, address: u32) -> bool;
     pub fn clear_breakpoints(&mut self);
     pub fn state(&self) -> &MachineState;
     pub fn state_mut(&mut self) -> &mut MachineState;
 }
 ```
 
-`MachineState` (or equivalent public accessor groups) exposes GPRs, EIP,
-EFLAGS, control registers, vector registers/masks/VFP_CSR, debug state,
-timer state, and the current run condition for embedding in debuggers/tests.
-Mutating state is intended for test setup/debugger integration; it is not a
-backdoor used by the executor to skip normal semantics.
+Stage 1 exposes `MachineState { gpr, eip, eflags }`, the host console via
+`host()`/`host_mut()`/`into_host()`, the retired-instruction counter, config,
+memory, and the breakpoint-management methods. Stages 2 and 3 extend the same
+machine with control registers, timer/TLB/debug, and vector state plus
+`tick_timer`/interrupt hooks. Mutating state is intended for test
+setup/debugger integration; it is not a backdoor used by the executor to skip
+normal semantics.
 
 `HostConsole` is an output-only callback/trait, for example
 `fn write_byte(&mut self, byte: u8)`. The library never writes to stdout; a
@@ -179,7 +185,9 @@ pub enum StopReason {
 
 `TrapInfo` records the vector, error code, faulting/return EIP and, for
 `#PF`, the faulting virtual address, so a debugger/tracer may inspect it.
-The exact naming can be refined in Stage 1, but the distinctions must remain:
+The Stage 1 API includes the variants for the full design, but only
+`Retired`, `Stopped`, and `Fatal` are produced until the corresponding
+Stage 2/3 behavior exists. The distinctions must remain:
 interrupt delivery, trap delivery, instruction retirement, host stop, and
 fatal condition are not conflated.
 
@@ -237,6 +245,12 @@ action, not an unbounded run loop. At the start of a call:
    retired in this step.
 4. Otherwise fetch/decode/execute one instruction.
 
+In Stage 1, step 3 is absent (there are no interrupt sources), and all
+architectural exceptions that Stages 2+ deliver through gates become
+`FatalReason::Architectural` at the faulting instruction address. Fetch
+completion, predicate skipping, base read/write order, host-stop handling,
+and retirement counting already follow this ordering.
+
 Instruction execution follows the manual's priority:
 
 1. Fetch/decode the complete instruction; fetch starts at EIP and may cross
@@ -270,10 +284,15 @@ normal architectural exception/trap handling wins. `HOST_TX` bytes already
 emitted are side effects of the host device and are not rolled back. The
 device registers themselves are not architectural CPU state.
 
-The CLI runner adds a step budget; the library does not silently stop at a
-default instruction count.
+Neither the library nor the CLI imposes an instruction-count limit. The CLI
+continues until a shutdown/host-break request, an address breakpoint, a fatal
+condition, or user interruption; a non-terminating guest therefore keeps
+running.
 
-## Timer, interrupts, and host event injection
+## Timer, interrupts, and host event injection (Stage 2)
+
+Stage 1 implements no timer state, `tick_timer`, external-interrupt queue, or
+gate delivery. These hooks arrive with the complete scalar privileged stage.
 
 - `tick_timer(n)` applies `n` core-timer ticks in order. A tick increments
   `TIMER_COUNT` modulo 2^32 while `ENABLE=1`; on a compare match it sets
@@ -469,7 +488,7 @@ claimed complete.
 
 ## CLI behavior
 
-Target command:
+Implemented Stage 1 command:
 
 ```text
 neocisc32-emulator [options] IMAGE.bin
@@ -477,18 +496,16 @@ neocisc32-emulator [options] IMAGE.bin
   --load-address ADDRESS
   --entry ADDRESS
   --memory-size BYTES
-  --max-steps N
   --break ADDRESS            repeatable
-  --timer-ticks-per-step N
   --trace
   --dump-state
   --version
   -h, --help
 ```
 
-- Defaults: load address 0; entry = load address; memory 64 MiB;
-  max steps 1,000,000; timer ticks per step 0; no host breakpoints. Address
-  and size values accept decimal, `0x` hex, and trailing-`H` hex.
+- Defaults: load address 0; entry = load address; memory 64 MiB; no host
+  breakpoints. Address and size values accept decimal, `0x` hex, and
+  trailing-`H` hex.
 - The input is read as a flat image and loaded into RAM at `--load-address`.
   `--entry` sets initial EIP. There is no ELF/object/relocation/command-line
   loader for symbols.
@@ -496,21 +513,23 @@ neocisc32-emulator [options] IMAGE.bin
   final state go to stderr. Normal stop exits 0; fatal architectural/bus/
   runtime error exits 1; CLI/IO/load error exits 2. Guest exit codes are
   reported and never override the CLI return code.
-- `--max-steps N` counts retired instructions. The CLI stops with a reported
-  step-limit reason before starting another instruction after N retirements.
-  Interrupt/trap deliveries and pre-fetch breakpoint stops do not consume
-  budget.
-- `--timer-ticks-per-step N` adds N host timer ticks after a `Retired`
-  outcome. It does not tick after trap/interrupt/host-stop outcomes.
+- There is no instruction-count limit or `--max-steps` option. The CLI runs
+  until a guest/host stop, a host address breakpoint, a fatal condition, or
+  user interruption. The retired-instruction counter is still reported.
+- Once Stage 2 exists, `--timer-ticks-per-step N` adds N host timer ticks
+  after a `Retired` outcome; it does not tick after trap/interrupt/host-stop
+  outcomes. The Stage 1 CLI does not accept this option.
 - `--break ADDRESS` installs a host prefetch breakpoint. It is separate from
   CPL 3 debug registers and `HOST_BREAK`.
 - `--trace` and `--dump-state` text is deterministic and line-oriented;
-  exact labels/format will be frozen with the Stage 1 CLI tests. Trace/state
+  its labels and format are frozen by the Stage 1 CLI tests. Trace/state
   text must never be mixed into stdout console output.
 
 ## Implementation stages
 
 ### Stage 0 — Design baseline
+
+**Status: complete.**
 
 Write the workspace rules, README, and this design. No source code yet.
 
@@ -519,13 +538,17 @@ the design is committed locally and the tree is clean.
 
 ### Stage 1 — Base-integer emulator and host runner
 
+**Status: complete.** The workspace has 52 tests: 6 library unit tests,
+41 library integration tests, and 5 CLI integration tests. Formatting, strict
+Clippy, and release build pass on Rust 1.100.1.
+
 Create the Cargo workspace and crates; implement:
 
 - sparse RAM and physical bus with host MMIO addressing, validation, and
   fatal BusError behavior;
 - host-control ID/STATUS/TX/EXIT/BREAK and HostConsole output adapter;
 - machine state, reset initialization, step state machine, and CLI image
-  loading/run/budget/reporting;
+  loading/run/reporting;
 - all Volume 1 integer instruction behavior and flags, memory/stack/control
   flow, predicates, two-slot ordering, atomic `CMPXCHG`;
 - base synchronous-exception detection and fatal fallback until Stage 2
@@ -533,10 +556,12 @@ Create the Cargo workspace and crates; implement:
 - Stage 1 tests using assembler dev-dependency programs and direct unit cases.
 
 Exit condition: flat integer programs run, produce host TX, terminate via
-HOST_EXIT/HOST_BREAK/max-steps, and report state/fatal correctly; every
+HOST_EXIT/HOST_BREAK/host address breakpoint, and report state/fatal correctly; every
 Volume 1 family and flag path has tests; BusError/MMIO rules are tested.
 
 ### Stage 2 — Complete scalar privileged architecture
+
+**Status: next; not implemented in Stage 1.**
 
 Add all system instructions, CR/gate/trap behavior, timer, MMU/TLB, debug,
 external interrupt queue, and CPL 3 semantics. Extend CLI timer options and
@@ -546,6 +571,8 @@ priority tests pass; no architectural behavior relies on host timing.
 
 ### Stage 3 — Complete SIMD architecture
 
+**Status: planned; not implemented in Stage 1.**
+
 Add vector state, all 59 VOPs, masks, SIMD control/VC priority, alignment/
 containment faults, integer lane semantics, and bit-exact floating-point/
 conversion/flag behavior. Exit condition: full 59-VOP test matrix plus
@@ -553,6 +580,8 @@ IEEE-754 rounding/NaN/flag cases pass; `SIMD_EN/#VC` and vector fault-precision
 paths pass; all 114 total schemas are covered.
 
 ### Stage 4 — Hardening
+
+**Status: planned.**
 
 Complete conformance regression vectors, multi-instruction scenario tests,
 CLI golden tests, deterministic replay checks, release builds, and user

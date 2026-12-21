@@ -1,0 +1,23 @@
+[package]
+name = "neocisc32-emulator"
+description = "Command-line frontend for the NeoCISC32 architectural emulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "neocisc32-emulator"
+path = "src/main.rs"
+
+[dependencies]
+neocisc32-emu = { path = "../neocisc32-emu" }
+
+[dev-dependencies]
+neocisc32-asm = { path = "../../../NeoCISC32-assembler/crates/neocisc32-asm" }
+
+[lints]
+workspace = true
