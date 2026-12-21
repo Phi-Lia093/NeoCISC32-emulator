@@ -24,6 +24,9 @@ use crate::state::{
 };
 use crate::tlb::{Tlb, TlbEntry, LARGE_PAGE_SIZE, PAGE_SIZE as TLB_PAGE_SIZE};
 
+#[path = "vector.rs"]
+mod vector;
+
 pub const DEFAULT_MEMORY_SIZE: u32 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +67,6 @@ enum ExecError {
     Architectural { vector: u8, error_code: u32 },
     PageFault { address: u32, error_code: u32 },
     SoftwareTrap { vector: u8, return_eip: u32 },
-    Unimplemented(Opcode),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1457,10 +1459,17 @@ impl<H: HostConsole> Emulator<H> {
     }
 
     fn execute(&mut self, instruction: &Instruction, next_eip: u32) -> Result<u32, ExecError> {
-        let Opcode::Scalar(opcode) = instruction.opcode else {
-            return Err(ExecError::Unimplemented(instruction.opcode));
-        };
         let operands = instruction.operands.as_slice();
+        if let Opcode::Vector(opcode) = instruction.opcode {
+            let kind = instruction.vector_type.ok_or(ExecError::Architectural {
+                vector: 1,
+                error_code: 0,
+            })?;
+            return self.execute_vector(opcode, kind, operands, next_eip);
+        }
+        let Opcode::Scalar(opcode) = instruction.opcode else {
+            unreachable!("the vector case was handled above");
+        };
         use ScalarOpcode as S;
         match opcode {
             S::Adc | S::Add | S::Sub | S::Sbb | S::And | S::Or | S::Xor => {
@@ -1782,11 +1791,6 @@ impl<H: HostConsole> Emulator<H> {
                 self.host_device.pending_exit = None;
                 self.host_device.pending_break = false;
                 self.enter_fatal(FatalReason::Bus(error))
-            }
-            Err(ExecError::Unimplemented(opcode)) => {
-                self.host_device.pending_exit = None;
-                self.host_device.pending_break = false;
-                self.enter_fatal(FatalReason::Unimplemented(opcode))
             }
         }
     }

@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+mod bigint;
 mod emulator;
 mod error;
 mod flags;
+mod float;
 mod host;
 mod memory;
 mod state;

@@ -75,6 +75,7 @@ pub struct MachineState {
 
     pub vfp_csr: u32,
     pub vmask: [u64; 4],
+    pub vector_registers: [[u8; 64]; 32],
 }
 
 impl MachineState {
@@ -103,6 +104,7 @@ impl MachineState {
             gates: [Gate::default(); 256],
             vfp_csr: 0,
             vmask: [0; 4],
+            vector_registers: [[0; 64]; 32],
         }
     }
 

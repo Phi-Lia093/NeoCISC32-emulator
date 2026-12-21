@@ -2,8 +2,6 @@
 
 use core::fmt;
 
-use neocisc32_isa::Opcode;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessKind {
     Read,
@@ -57,7 +55,6 @@ pub enum FatalReason {
         error_code: u32,
         instruction_address: u32,
     },
-    Unimplemented(Opcode),
 }
 
 impl fmt::Display for FatalReason {
@@ -72,11 +69,6 @@ impl fmt::Display for FatalReason {
                 formatter,
                 "undeliverable architectural exception vector={vector} error={error_code} at {:08X}H",
                 instruction_address
-            ),
-            Self::Unimplemented(opcode) => write!(
-                formatter,
-                "instruction {} is not implemented in this emulator stage",
-                opcode.mnemonic()
             ),
         }
     }

@@ -1,4 +1,5 @@
 mod common;
+mod vector_common;
 
 use neocisc32_emu::{AccessKind, FatalReason, Gate, StepOutcome};
 
@@ -225,4 +226,77 @@ fn software_bp_clears_status_and_does_not_single_step() {
     assert_eq!(emulator.state().dbg_status, 0);
     assert_eq!(emulator.state().trap_eip, 1);
     assert_eq!(emulator.state().eip, 0x600);
+}
+
+#[test]
+fn vector_memory_and_vector_execution_participate_in_debug_events() {
+    let mut emulator = user_debug("VLD.RAW [r8],v1");
+    emulator.state_mut().simd_en = true;
+    emulator.state_mut().set_gpr(8, 0x200);
+    emulator.state_mut().dbg_addr[0] = 0x200;
+    emulator.state_mut().dbg_ctrl = 1 << 11;
+    emulator
+        .memory_mut()
+        .write(0x200, &[0x42; 64], AccessKind::Write)
+        .unwrap();
+    let length = assemble("VLD.RAW [r8],v1").len() as u32;
+    match emulator.step() {
+        StepOutcome::TrapDelivered(info) => {
+            assert_eq!(info.vector, 5);
+            assert_eq!(info.return_eip, length);
+        }
+        other => panic!("expected vector read breakpoint, got {other:?}"),
+    }
+    assert_eq!(emulator.state().dbg_status, 1 << 11);
+    assert_eq!(emulator.state().vector_registers[1], [0x42; 64]);
+
+    let mut emulator = user_debug("VST.RAW v1,[r8]");
+    emulator.state_mut().simd_en = true;
+    emulator.state_mut().set_gpr(8, 0x200);
+    emulator.state_mut().vector_registers[1] = [0x33; 64];
+    emulator.state_mut().dbg_addr[5] = 0x200;
+    emulator.state_mut().dbg_ctrl = 1 << 6;
+    match emulator.step() {
+        StepOutcome::TrapDelivered(info) => assert_eq!(info.vector, 5),
+        other => panic!("expected vector write breakpoint, got {other:?}"),
+    }
+    assert_eq!(emulator.state().dbg_status, 1 << 6);
+    assert_eq!(
+        emulator.memory().read(0x200, 64, AccessKind::Read).unwrap(),
+        [0x33; 64]
+    );
+
+    let mut emulator = user_debug("PRED E VADD.I32 v1,v2,v3");
+    emulator.state_mut().simd_en = true;
+    emulator.state_mut().dbg_addr[10] = 0;
+    emulator.state_mut().dbg_ctrl = 1 << 1;
+    match emulator.step() {
+        StepOutcome::TrapDelivered(info) => {
+            assert_eq!(info.vector, 5);
+            assert_eq!(info.return_eip, 0);
+        }
+        other => panic!("expected vector execute breakpoint, got {other:?}"),
+    }
+    assert_eq!(emulator.state().dbg_status, 1 << 1);
+    assert_eq!(emulator.instructions_retired(), 0);
+    assert_eq!(emulator.state().vector_registers[3], [0; 64]);
+
+    let mut emulator = user_debug("VADD.I32 v1,v2,v3");
+    emulator.state_mut().simd_en = true;
+    emulator.state_mut().dbg_ctrl = 1;
+    emulator.state_mut().vector_registers[1] = vector_common::vector_lanes(4, &[1, 2, 3, 4]);
+    emulator.state_mut().vector_registers[2] = vector_common::vector_lanes(4, &[10, 20, 30, 40]);
+    let length = assemble("VADD.I32 v1,v2,v3").len() as u32;
+    match emulator.step() {
+        StepOutcome::TrapDelivered(info) => {
+            assert_eq!(info.vector, 5);
+            assert_eq!(info.return_eip, length);
+        }
+        other => panic!("expected vector single-step, got {other:?}"),
+    }
+    assert_eq!(emulator.state().dbg_status, 1);
+    let result = emulator.state().vector_registers[3];
+    assert_eq!(vector_common::vector_lane(&result, 0, 4), 11);
+    assert_eq!(vector_common::vector_lane(&result, 3, 4), 44);
+    assert_eq!(emulator.instructions_retired(), 1);
 }
