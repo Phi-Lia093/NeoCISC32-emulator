@@ -360,21 +360,20 @@ proceed without another question.
 
 ## Current state and next milestone
 
-- **Current state:** Stages 1 and 2 are implemented and tested. The Cargo
+- **Current state:** all four stages are implemented and tested. The Cargo
   workspace contains `neocisc32-emu` (library) and `neocisc32-emulator`
-  (CLI). All 55 scalar schemas execute: base integer behavior, control
-  registers, gates/traps, software and hardware interrupts, core timer,
-  two-level MMU/TLB, and CPL 3 debug support. The Stage 2 workspace has 94
-  tests, including assembler-built programs, paging/TLB fault tests, timer
-  and interrupt delivery, debug priority tests, and CLI integration tests.
-  SIMD is not implemented; valid vector instructions stop with the
-  emulator's `Unimplemented` fatal reason. There is no runtime reset or
-  instruction-count limit.
-- **Next milestone:** Stage 3, complete SIMD architecture: vector state,
-  masks, all 59 VOPs, SIMD_EN/#VC, vector memory rules, integer lane
-  operations, IEEE-754 software floating point, conversions, and constants.
-  Preserve the scalar suite while adding the vector implementation. Do not
-  claim Stage 3 until the complete vector and floating-point matrices pass.
+  (CLI). All 55 scalar schemas and all 59 vector VOPs execute: base integer
+  behavior, control registers, gates/traps, software and hardware interrupts,
+  core timer, two-level MMU/TLB, CPL 3 debug support, vector memory/masks/
+  integer operations, conversions, constants, and an in-house software
+  IEEE-754 implementation with all four rounding modes. The workspace has
+  134 tests, including assembler-built programs, paging/TLB fault tests,
+  timer and interrupt delivery, debug priority tests, vector type matrices,
+  directed-rounding/NaN/flag tests, randomized host-reference checks, and CLI
+  integration tests. There is no runtime reset or instruction-count limit.
+- **Next work:** follow-up fixes or explicitly requested extensions only.
+  Preserve the full scalar and vector suites when changing shared state,
+  execution order, or the software floating-point layer.
 - **Dependency handoff:** the assembler repository at commit `375fd45`
   exposes `neocisc32-isa` version 0.2.0 with `decode_one`, typed instructions,
   and the full 55+59 table set; use it rather than copying its tables.

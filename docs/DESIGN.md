@@ -5,10 +5,9 @@ This document defines the v1.0.0 Rust emulator design for
 behavior. This file records the project's own decisions: library boundary,
 host service contract, execution model, CLI behavior, and delivery plan.
 
-**Status:** design baseline with **Stages 1 and 2 implemented and verified**,
-2026-12-21. Stage 3 (SIMD) and Stage 4 (hardening/publication) remain. The
-sections below describe the full target; where a capability is not yet
-implemented, the stage is named.
+**Status:** complete v1.0.0 implementation and hardening, 2026-12-21. All
+four stages below are implemented and verified: 55 scalar schemas and 59
+vector VOPs, with 134 tests passing.
 
 ## Decisions fixed with the maintainer
 
@@ -107,24 +106,29 @@ crates/
       host.rs           host control page and HostConsole output trait
       state.rs          GPRs, EFLAGS, privileged/control/debug/vector-control state
       tlb.rs            translation cache and invalidation
+      vector.rs         vector execution, masks, memory, conversions, constants
+      float.rs          exact software IEEE-754 arithmetic and conversions
+      bigint.rs         arbitrary-precision integer engine for float rounding
       error.rs          Bus/config/load errors, outcomes, fatal/stop types
     tests/
       binary_ops.rs, data_and_control.rs, cmpxchg.rs, host_and_bus.rs
       privileged.rs, interrupts.rs, mmu.rs, debug.rs
+      vector_memory.rs, vector_integer.rs, vector_float.rs
       common/mod.rs     shared assembler-backed test helpers
+      vector_common/mod.rs
   neocisc32-emulator/
     Cargo.toml
     src/main.rs         CLI argument/file/report handling
     tests/cli.rs        binary integration tests
 ```
 
-Later stages may split execution into more modules. The API boundary is the
+The implementation may split execution into more modules as it evolves. The API boundary is the
 requirement: library logic has no stdout/stderr/file-argument dependencies,
 and the CLI has no instruction semantics.
 
 ### Public library shape
 
-The implemented Stage 2 shape is:
+The implemented shape is:
 
 ```rust
 pub struct EmulatorConfig {
@@ -160,7 +164,7 @@ impl<H: HostConsole> Emulator<H> {
 `MachineState` exposes GPRs, EIP, EFLAGS, CPL/GIE/PE and saved trap state,
 trap cause/PF address, all 256 gates, timer and PT_BASE state, debug
 control/address/status registers, `VFP_CSR`, and the four 64-bit masks.
-Stage 3 adds the 32 vector data registers. The host console is available via
+It also exposes the 32 512-bit vector data registers. The host console is available via
 `host()`/`host_mut()`/`into_host()` alongside the retired-instruction counter,
 config, memory, breakpoint management, timer ticks, external interrupt
 injection, and the TLB entry count. Mutating state is intended for test
@@ -193,9 +197,8 @@ pub enum StopReason {
 
 `TrapInfo` records the vector, error code, faulting/return EIP and, for
 `#PF`, the faulting virtual address, so a debugger/tracer may inspect it.
-The Stage 2 API produces `Retired`, `TrapDelivered`, `InterruptDelivered`,
-`Stopped`, and `Fatal`; valid vector instructions still stop with `Fatal`'s
-`Unimplemented` reason until Stage 3. The distinctions must remain:
+The API produces `Retired`, `TrapDelivered`, `InterruptDelivered`, `Stopped`,
+and `Fatal`. The distinctions must remain:
 interrupt delivery, trap delivery, instruction retirement, host stop, and
 fatal condition are not conflated.
 
@@ -485,18 +488,23 @@ SIMD is delivered after scalar/privileged behavior is stable:
 
 Host `f32`/`f64` operators are insufficient as the sole implementation:
 they do not expose all dynamic rounding modes or sticky IEEE flags, and
-naively composed operations can double-round. Stage 3 will use a dedicated
+naively composed operations can double-round. The emulator uses a dedicated
 bit-exact software floating-point layer for add/subtract/multiply/divide/
-sqrt/min/max/FMA/conversions. It will encode/decode IEEE fields explicitly,
-round in all four modes, produce flags, canonicalize NaNs, and test
-subnormals/signed zero/infinities/overflow/underflow/inexact results.
-Integer lane arithmetic is independent of that layer. This is intentionally
-the highest-risk area and receives its own test matrix before Stage 3 is
-claimed complete.
+sqrt/min/max/FMA/conversions. It decodes IEEE fields explicitly, keeps exact
+intermediate values in an arbitrary-precision integer, rounds in all four
+modes, produces flags, canonicalizes NaNs, and covers subnormals, signed
+zero, infinities, overflow, underflow, and inexact results. Integer lane
+arithmetic is independent of that layer.
+
+Underflow (`UE`) uses the IEEE 754 tininess-after-rounding choice: `UE` is set
+when the rounded result is subnormal (or zero) and the operation is inexact.
+This implementation choice is fixed for deterministic replay. The full test
+matrix includes direct edge vectors and deterministic randomized comparisons
+against the host IEEE-754 engine in round-to-nearest-even mode.
 
 ## CLI behavior
 
-Implemented Stage 2 command:
+Implemented command:
 
 ```text
 neocisc32-emulator [options] IMAGE.bin
@@ -583,7 +591,13 @@ priority tests pass; no architectural behavior relies on host timing.
 
 ### Stage 3 — Complete SIMD architecture
 
-**Status: next; not implemented in Stage 2.**
+**Status: complete.** All 59 VOPs, vector masks, SIMD memory rules, SIMD
+conversion groups, constants, and software IEEE-754 arithmetic are
+implemented. The final workspace has 134 tests; the stage added tests for all
+vector families, directed rounding, sticky flags, NaN canonicalization,
+overflow/underflow, signed zero, conversions, SIMD_EN/#VC, and vector debug
+events. The software float tests include deterministic randomized
+host-reference comparisons in round-to-nearest-even mode.
 
 Add vector state, all 59 VOPs, masks, SIMD control/VC priority, alignment/
 containment faults, integer lane semantics, and bit-exact floating-point/
@@ -593,7 +607,8 @@ paths pass; all 114 total schemas are covered.
 
 ### Stage 4 — Hardening
 
-**Status: planned.**
+**Status: complete.** Documentation, dependency checks, formatting, strict
+Clippy, the complete workspace test suite, and the release build are green.
 
 Complete conformance regression vectors, multi-instruction scenario tests,
 CLI golden tests, deterministic replay checks, release builds, and user

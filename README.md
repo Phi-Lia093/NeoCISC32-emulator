@@ -9,16 +9,16 @@ decoding, operand types, opcode tables, and architectural metadata.
 
 ## Status
 
-**Stages 1 and 2 are implemented:** complete base-integer and privileged
-scalar execution, sparse RAM, host-control page, gates and traps, timer,
-MMU/TLB, debug support, external interrupt injection, and the flat-image CLI.
-Stage 3 (SIMD) remains planned. This README, [CLAUDE.md](CLAUDE.md), and
-[docs/DESIGN.md](docs/DESIGN.md) define the implemented behavior and the
-remaining contract.
+**All implementation stages are complete:** the emulator covers the full
+v1.0.0 scalar and SIMD architecture, including all 55 scalar schemas, all 59
+vector VOPs, privileged/scalar debug behavior, two-level paging, the software
+IEEE-754 floating-point unit, and the flat-image CLI. The workspace has 134
+tests. This README, [CLAUDE.md](CLAUDE.md), and [docs/DESIGN.md](docs/DESIGN.md)
+define the implemented behavior and its maintenance contract.
 
 ## Scope
 
-The final emulator will implement the complete v1.0.0 architecture in stages:
+The emulator implements the complete v1.0.0 architecture:
 
 - 32-bit single-core integer execution with all 47 base families, including
   byte/dword operations, memory and EIP-relative addressing, predicates,
@@ -40,9 +40,11 @@ NeoCISC32-emulator/
   Cargo.toml                         workspace
   crates/
     neocisc32-emu/                   reusable emulator library
-      src/emulator.rs                step loop and base-integer execution
+      src/emulator.rs                step loop, scalar execution, traps, bus
       src/memory.rs, host.rs         sparse RAM and host-control device
       src/flags.rs, state.rs, tlb.rs flag rules, machine state, translation cache
+      src/vector.rs, float.rs        vector execution and software IEEE-754
+      src/bigint.rs                  exact integer engine for float rounding
       tests/                         architectural integration tests
     neocisc32-emulator/              command-line frontend
       src/main.rs                    file/argument handling and reports
@@ -51,16 +53,16 @@ NeoCISC32-emulator/
 ```
 
 - `neocisc32-emu` owns CPU state, physical memory, execution, traps, timers,
-  debug state, MMU/TLB, and the host-control device; Stage 3 adds vector
-  state here. It depends on `neocisc32-isa` and has no CLI or file-loading
-  logic.
+  debug state, MMU/TLB, vector state, the software floating-point unit, and the
+  host-control device. It depends on `neocisc32-isa` and has no CLI or
+  file-loading logic.
 - `neocisc32-emulator` is the `neocisc32-emulator` binary. It loads the flat
   image, configures the library, runs it, and prints console/report output.
 
 The runtime dependency on the assembler repository is:
 
 ```toml
-neocisc32-isa = { path = "../NeoCISC32-assembler/crates/neocisc32-isa" }
+neocisc32-isa = { path = "../../../NeoCISC32-assembler/crates/neocisc32-isa" }
 ```
 
 The tooling workspace is GPLv3, as is this repository. No third-party Rust
@@ -141,14 +143,19 @@ architectural exception/debug state.
 - The two-level MMU, TLB invalidation, A/D updates, CPL 3 single-step and
   execute/data debug breakpoints, gates, software `INT`/`BP`/`IRET`, and
   timer interrupt delivery follow the scalar architecture.
+- All vector memory, integer, mask, comparison, conversion, and floating-point
+  operations follow Volume 3. Floating-point arithmetic uses an in-house exact
+  integer engine for all four rounding modes, sticky flags, canonical NaNs,
+  subnormals, and single-rounding FMA. Underflow uses the IEEE tininess-after-
+  rounding choice.
 - Physical memory is sparse 4 KiB RAM, zero-initialized on demand, within a
   configured capacity. Access outside installed RAM and outside the host
   control page stops with `BusError`.
 - Host prefetch breakpoints (`--break`) and the guest `HOST_BREAK` request are
   separate from the architecture's CPL 3 debug registers and `#DB` mechanism.
-- A valid vector instruction that has not reached Stage 3 decodes through
-  `neocisc32-isa` but stops with the emulator's `Unimplemented` fatal reason.
-  It is not misreported as an ISA `#UD`.
+- Every valid scalar and vector instruction has an execution path; reserved
+  encodings and architectural exceptions are reported as ISA `#UD`/`#GP`/
+  `#PF`/`#DE`/`#VC` conditions according to the manual.
 
 The detailed API, boundary ordering, memory rules, exception priority, stage
 plan, and acceptance matrix are in [docs/DESIGN.md](docs/DESIGN.md).

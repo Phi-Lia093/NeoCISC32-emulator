@@ -438,7 +438,9 @@ pub(crate) fn div(a: u64, b: u64, format: FloatFormat, rounding: u32, flags: &mu
     let left = magnitude_a.to_u128();
     let right = magnitude_b.to_u128();
     let precision = format.precision as i32;
-    let shift = precision + 2 - (left.leading_zeros() as i32 - right.leading_zeros() as i32);
+    let left_bits = 128 - left.leading_zeros() as i32;
+    let right_bits = 128 - right.leading_zeros() as i32;
+    let shift = precision + 2 - (left_bits - right_bits);
     debug_assert!(shift >= 0);
     let numerator = left << shift as u32;
     let quotient = numerator / right;
@@ -1056,6 +1058,145 @@ mod tests {
                     expected.to_bits()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn round_to_nearest_special_values_match_host_reference() {
+        let f32_patterns = [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x3F80_0000,
+            0xBF80_0000,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x7F7F_FFFF,
+            0xFF7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FC0_0000,
+            0x7F80_0001,
+        ];
+        let mut flags = 0u32;
+        for a in f32_patterns {
+            for b in f32_patterns {
+                let fa = f32::from_bits(a);
+                let fb = f32::from_bits(b);
+                let cases = [
+                    (
+                        add(
+                            u64::from(a),
+                            u64::from(b),
+                            F32,
+                            RND_NEAREST_EVEN,
+                            &mut flags,
+                        ),
+                        fa + fb,
+                        "add",
+                    ),
+                    (
+                        sub(
+                            u64::from(a),
+                            u64::from(b),
+                            F32,
+                            RND_NEAREST_EVEN,
+                            &mut flags,
+                        ),
+                        fa - fb,
+                        "sub",
+                    ),
+                    (
+                        mul(
+                            u64::from(a),
+                            u64::from(b),
+                            F32,
+                            RND_NEAREST_EVEN,
+                            &mut flags,
+                        ),
+                        fa * fb,
+                        "mul",
+                    ),
+                    (
+                        div(
+                            u64::from(a),
+                            u64::from(b),
+                            F32,
+                            RND_NEAREST_EVEN,
+                            &mut flags,
+                        ),
+                        fa / fb,
+                        "div",
+                    ),
+                    (
+                        fma(
+                            u64::from(a),
+                            u64::from(b),
+                            u64::from(a),
+                            F32,
+                            RND_NEAREST_EVEN,
+                            &mut flags,
+                        ),
+                        fa.mul_add(fb, fa),
+                        "fma",
+                    ),
+                ];
+                for (actual, expected, operation) in cases {
+                    assert!(
+                        same_f32_reference(actual, expected),
+                        "{operation} special mismatch: a={a:08X} b={b:08X} actual={actual} expected={}",
+                        expected.to_bits()
+                    );
+                }
+            }
+            assert!(same_f32_reference(
+                sqrt(u64::from(a), F32, RND_NEAREST_EVEN, &mut flags),
+                f32::from_bits(a).sqrt()
+            ));
+        }
+
+        let f64_patterns = [
+            0x0000_0000_0000_0000u64,
+            0x8000_0000_0000_0000,
+            0x3FF0_0000_0000_0000,
+            0xBFF0_0000_0000_0000,
+            0x0000_0000_0000_0001,
+            0x000F_FFFF_FFFF_FFFF,
+            0x0010_0000_0000_0000,
+            0x7FEF_FFFF_FFFF_FFFF,
+            0xFFEF_FFFF_FFFF_FFFF,
+            0x7FF0_0000_0000_0000,
+            0xFFF0_0000_0000_0000,
+            0x7FF8_0000_0000_0000,
+            0x7FF0_0000_0000_0001,
+        ];
+        for a in f64_patterns {
+            for b in f64_patterns {
+                let fa = f64::from_bits(a);
+                let fb = f64::from_bits(b);
+                let cases = [
+                    (add(a, b, F64, RND_NEAREST_EVEN, &mut flags), fa + fb, "add"),
+                    (sub(a, b, F64, RND_NEAREST_EVEN, &mut flags), fa - fb, "sub"),
+                    (mul(a, b, F64, RND_NEAREST_EVEN, &mut flags), fa * fb, "mul"),
+                    (div(a, b, F64, RND_NEAREST_EVEN, &mut flags), fa / fb, "div"),
+                    (
+                        fma(a, b, a, F64, RND_NEAREST_EVEN, &mut flags),
+                        fa.mul_add(fb, fa),
+                        "fma",
+                    ),
+                ];
+                for (actual, expected, operation) in cases {
+                    assert!(
+                        same_f64_reference(actual, expected),
+                        "{operation} special mismatch: a={a:016X} b={b:016X} actual={actual:016X} expected={:016X}",
+                        expected.to_bits()
+                    );
+                }
+            }
+            assert!(same_f64_reference(
+                sqrt(a, F64, RND_NEAREST_EVEN, &mut flags),
+                f64::from_bits(a).sqrt()
+            ));
         }
     }
 }
